@@ -1,0 +1,755 @@
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
+import {
+  appInfo as fetchAppInfo,
+  connectConnection,
+  disconnectConnection,
+  listConnections,
+  listDatabases,
+  listObjects,
+  toIpcError,
+  type AppInfo,
+  type ConnectionInfo,
+  type ConnectionProfile,
+  type DbObject,
+  type IpcError,
+} from "../lib/ipc";
+import { newId, loadPrefs, savePrefs, type Prefs } from "../lib/storage";
+import { useToast } from "../components/ui/Toast";
+
+export type TabKind = "query" | "table-data" | "designer" | "mongo-collection";
+
+interface TabBase {
+  id: string;
+  title: string;
+  dirty: boolean;
+}
+
+export interface QueryDocTab extends TabBase {
+  kind: "query";
+  connectionId: string;
+  database: string;
+  sql: string;
+}
+
+export interface TableDataDocTab extends TabBase {
+  kind: "table-data";
+  connectionId: string;
+  database: string;
+  table: string;
+  objectKind: "table" | "view";
+}
+
+export interface DesignerDocTab extends TabBase {
+  kind: "designer";
+  connectionId: string;
+  database: string;
+  table: string | null;
+}
+
+export interface MongoDocTab extends TabBase {
+  kind: "mongo-collection";
+  connectionId: string;
+  database: string;
+  collection: string;
+}
+
+export type DocTab = QueryDocTab | TableDataDocTab | DesignerDocTab | MongoDocTab;
+
+export type ConnectionStatus = "idle" | "connecting" | "connected" | "error";
+
+export interface NamespaceEntry {
+  name: string;
+  expanded: boolean;
+  loaded: boolean;
+  loading: boolean;
+  objects: DbObject[];
+  error: IpcError | null;
+}
+
+export interface ConnectionRuntime {
+  profile: ConnectionProfile;
+  status: ConnectionStatus;
+  info: ConnectionInfo | null;
+  error: IpcError | null;
+  expanded: boolean;
+  namespaces: NamespaceEntry[];
+}
+
+interface AppStore {
+  profiles: ConnectionProfile[];
+  profilesLoading: boolean;
+  profilesError: IpcError | null;
+  refreshProfiles: () => Promise<void>;
+  runtimes: Record<string, ConnectionRuntime>;
+  connect: (id: string) => Promise<boolean>;
+  disconnect: (id: string) => Promise<void>;
+  refreshNamespaces: (id: string) => Promise<void>;
+  loadNamespace: (id: string, database: string, force?: boolean) => Promise<void>;
+  reloadNamespace: (id: string, database: string) => Promise<void>;
+  setNamespaceExpanded: (id: string, database: string, expanded: boolean) => void;
+  setConnectionExpanded: (id: string, expanded: boolean) => void;
+  tabs: DocTab[];
+  activeTabId: string | null;
+  activeTab: DocTab | null;
+  setActiveTabId: (id: string | null) => void;
+  updateTab: (id: string, updater: (tab: DocTab) => DocTab) => void;
+  setTabDirty: (id: string, dirty: boolean) => void;
+  closeTab: (id: string) => void;
+  openQueryTab: (
+    connectionId: string,
+    database?: string | null,
+    sql?: string,
+  ) => Promise<QueryDocTab | null>;
+  openTableData: (
+    connectionId: string,
+    database: string,
+    table: string,
+    objectKind?: "table" | "view",
+  ) => Promise<TableDataDocTab | null>;
+  openDesigner: (
+    connectionId: string,
+    database: string,
+    table: string | null,
+  ) => Promise<DesignerDocTab | null>;
+  openMongoCollection: (
+    connectionId: string,
+    database: string,
+    collection: string,
+  ) => Promise<MongoDocTab | null>;
+  sidebarWidth: number;
+  setSidebarWidth: (value: number) => void;
+  terminalOpen: boolean;
+  setTerminalOpen: (value: boolean | ((current: boolean) => boolean)) => void;
+  terminalHeight: number;
+  setTerminalHeight: (value: number) => void;
+  terminalRequest: { profileId: string | null; nonce: number } | null;
+  requestTerminal: (profileId: string | null) => void;
+  pageSize: number;
+  setPageSize: (value: number) => void;
+  paletteOpen: boolean;
+  setPaletteOpen: (value: boolean) => void;
+  appInfo: AppInfo | null;
+  profileById: (id: string) => ConnectionProfile | undefined;
+  defaultDatabase: (id: string) => string | null;
+}
+
+const AppContext = createContext<AppStore | null>(null);
+
+function namespaceDefaults(names: string[]): NamespaceEntry[] {
+  return names.map((name) => ({
+    name,
+    expanded: false,
+    loaded: false,
+    loading: false,
+    objects: [],
+    error: null,
+  }));
+}
+
+export function AppProvider({ children }: { children: ReactNode }) {
+  const { notify } = useToast();
+  const initialPrefs = useRef<Prefs>(loadPrefs());
+  const [profiles, setProfiles] = useState<ConnectionProfile[]>([]);
+  const [profilesLoading, setProfilesLoading] = useState(true);
+  const [profilesError, setProfilesError] = useState<IpcError | null>(null);
+  const [runtimes, setRuntimes] = useState<Record<string, ConnectionRuntime>>({});
+  const [tabs, setTabs] = useState<DocTab[]>([]);
+  const [activeTabId, setActiveTabId] = useState<string | null>(null);
+  const [sidebarWidth, setSidebarWidthState] = useState(initialPrefs.current.sidebarWidth);
+  const [terminalOpen, setTerminalOpenState] = useState(initialPrefs.current.terminalOpen);
+  const [terminalHeight, setTerminalHeightState] = useState(initialPrefs.current.terminalHeight);
+  const [terminalRequest, setTerminalRequest] = useState<{
+    profileId: string | null;
+    nonce: number;
+  } | null>(null);
+  const [pageSize, setPageSizeState] = useState(initialPrefs.current.pageSize);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [appInfo, setAppInfo] = useState<AppInfo | null>(null);
+
+  const tabsRef = useRef<DocTab[]>([]);
+  const runtimesRef = useRef<Record<string, ConnectionRuntime>>({});
+  const queryCounter = useRef(1);
+  const terminalNonce = useRef(0);
+  const profileRef = useRef<ConnectionProfile[]>([]);
+
+  useEffect(() => {
+    tabsRef.current = tabs;
+  }, [tabs]);
+  useEffect(() => {
+    runtimesRef.current = runtimes;
+  }, [runtimes]);
+  useEffect(() => {
+    profileRef.current = profiles;
+  }, [profiles]);
+
+  /* ------------------------------------------------------------ profiles */
+
+  const refreshProfiles = useCallback(async () => {
+    setProfilesLoading(true);
+    try {
+      const list = await listConnections();
+      profileRef.current = list;
+      setProfiles(list);
+      setProfilesError(null);
+      const current = runtimesRef.current;
+      const next: Record<string, ConnectionRuntime> = {};
+      for (const profile of list) {
+        next[profile.id] = current[profile.id] ?? {
+          profile,
+          status: "idle",
+          info: null,
+          error: null,
+          expanded: false,
+          namespaces: [],
+        };
+        next[profile.id] = { ...next[profile.id], profile };
+      }
+      runtimesRef.current = next;
+      setRuntimes(next);
+    } catch (error) {
+      setProfilesError(toIpcError(error));
+    } finally {
+      setProfilesLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshProfiles();
+    fetchAppInfo()
+      .then(setAppInfo)
+      .catch(() => setAppInfo(null));
+  }, [refreshProfiles]);
+
+  const patchRuntime = useCallback(
+    (id: string, updater: (runtime: ConnectionRuntime) => ConnectionRuntime) => {
+      const existing = runtimesRef.current[id];
+      if (!existing) return;
+      const next = { ...runtimesRef.current, [id]: updater(existing) };
+      // Keep the ref current before the next render so callers that await a
+      // command (connect then open a query tab) can read the new namespaces.
+      runtimesRef.current = next;
+      setRuntimes(next);
+    },
+    [],
+  );
+
+  const defaultDatabase = useCallback((id: string): string | null => {
+    const runtime = runtimesRef.current[id];
+    if (!runtime) return null;
+    if (runtime.info && runtime.info.databases.length > 0) {
+      if (runtime.profile.dialect === "postgres") {
+        return runtime.info.databases.includes("public")
+          ? "public"
+          : runtime.info.databases[0];
+      }
+      if (
+        runtime.profile.database &&
+        runtime.info.databases.includes(runtime.profile.database)
+      ) {
+        return runtime.profile.database;
+      }
+      return runtime.info.databases[0];
+    }
+    return runtime.profile.database ?? null;
+  }, []);
+
+  /* ----------------------------------------------------------- connection */
+
+  const connect = useCallback(
+    async (id: string): Promise<boolean> => {
+      const profile = profileRef.current.find((item) => item.id === id);
+      if (!profile) {
+        notify("Connection profile not found.", "error");
+        return false;
+      }
+      patchRuntime(id, (runtime) => ({
+        ...runtime,
+        status: "connecting",
+        error: null,
+      }));
+      try {
+        const info = await connectConnection(id);
+        patchRuntime(id, (runtime) => ({
+          ...runtime,
+          status: "connected",
+          info,
+          error: null,
+          expanded: true,
+          namespaces: namespaceDefaults(info.databases).map((entry) => {
+            const previous = runtime.namespaces.find((item) => item.name === entry.name);
+            return previous
+              ? { ...previous, error: null, loading: false }
+              : entry;
+          }),
+        }));
+        return true;
+      } catch (error) {
+        const ipcError = toIpcError(error);
+        patchRuntime(id, (runtime) => ({
+          ...runtime,
+          status: "error",
+          error: ipcError,
+          info: runtime.info,
+        }));
+        notify(`Could not connect to ${profile.name}.`, "error", ipcError.message);
+        return false;
+      }
+    },
+    [notify, patchRuntime],
+  );
+
+  const disconnect = useCallback(
+    async (id: string) => {
+      try {
+        await disconnectConnection(id);
+      } catch (error) {
+        notify("Disconnect failed.", "error", toIpcError(error).message);
+      }
+      patchRuntime(id, (runtime) => ({
+        ...runtime,
+        status: "idle",
+        info: null,
+        error: null,
+        namespaces: [],
+      }));
+    },
+    [notify, patchRuntime],
+  );
+
+  const applyNamespaces = useCallback(
+    (id: string, names: string[]) => {
+      const profile = profileRef.current.find((item) => item.id === id);
+      if (!profile) return;
+      patchRuntime(id, (runtime) => ({
+        ...runtime,
+        namespaces: names.map((name) => {
+          const previous = runtime.namespaces.find((item) => item.name === name);
+          return previous ?? {
+            name,
+            expanded: false,
+            loaded: false,
+            loading: false,
+            objects: [],
+            error: null,
+          };
+        }),
+      }));
+    },
+    [patchRuntime],
+  );
+
+  const refreshNamespaces = useCallback(
+    async (id: string) => {
+      try {
+        const names = await listDatabases(id);
+        applyNamespaces(id, names);
+        patchRuntime(id, (runtime) => ({
+          ...runtime,
+          status: "connected",
+          error: null,
+          info: runtime.info ? { ...runtime.info, databases: names } : runtime.info,
+        }));
+        const runtime = runtimesRef.current[id];
+        const toReload = runtime?.namespaces.filter((entry) => entry.loaded) ?? [];
+        await Promise.all(
+          toReload.map(async (entry) => {
+            try {
+              const objects = await listObjects(id, entry.name);
+              patchRuntime(id, (current) => ({
+                ...current,
+                namespaces: current.namespaces.map((item) =>
+                  item.name === entry.name ? { ...item, objects, error: null } : item,
+                ),
+              }));
+            } catch {
+              // keep prior objects; the row-level retry handles errors
+            }
+          }),
+        );
+      } catch (error) {
+        notify("Could not refresh namespaces.", "error", toIpcError(error).message);
+      }
+    },
+    [applyNamespaces, notify, patchRuntime],
+  );
+
+  const loadNamespace = useCallback(
+    async (id: string, database: string, force = false) => {
+      const runtime = runtimesRef.current[id];
+      const existing = runtime?.namespaces.find((entry) => entry.name === database);
+      if (!existing) return;
+      if (existing.loaded && !force) return;
+      patchRuntime(id, (current) => ({
+        ...current,
+        namespaces: current.namespaces.map((entry) =>
+          entry.name === database
+            ? { ...entry, loading: true, error: null, expanded: true }
+            : entry,
+        ),
+      }));
+      try {
+        const objects = await listObjects(id, database);
+        patchRuntime(id, (current) => ({
+          ...current,
+          namespaces: current.namespaces.map((entry) =>
+            entry.name === database
+              ? { ...entry, objects, loading: false, loaded: true, error: null }
+              : entry,
+          ),
+        }));
+      } catch (error) {
+        const ipcError = toIpcError(error);
+        patchRuntime(id, (current) => ({
+          ...current,
+          namespaces: current.namespaces.map((entry) =>
+            entry.name === database
+              ? { ...entry, loading: false, loaded: true, error: ipcError }
+              : entry,
+          ),
+        }));
+      }
+    },
+    [patchRuntime],
+  );
+
+  const reloadNamespace = useCallback(
+    async (id: string, database: string) => {
+      await loadNamespace(id, database, true);
+    },
+    [loadNamespace],
+  );
+
+  const setNamespaceExpanded = useCallback(
+    (id: string, database: string, expanded: boolean) => {
+      patchRuntime(id, (runtime) => ({
+        ...runtime,
+        namespaces: runtime.namespaces.map((entry) =>
+          entry.name === database ? { ...entry, expanded } : entry,
+        ),
+      }));
+      if (expanded) void loadNamespace(id, database);
+    },
+    [loadNamespace, patchRuntime],
+  );
+
+  const setConnectionExpanded = useCallback(
+    (id: string, expanded: boolean) => {
+      patchRuntime(id, (runtime) => ({ ...runtime, expanded }));
+    },
+    [patchRuntime],
+  );
+
+  /* ----------------------------------------------------------------- tabs */
+
+  const commitTabs = useCallback((next: DocTab[]) => {
+    tabsRef.current = next;
+    setTabs(next);
+  }, []);
+
+  const updateTab = useCallback(
+    (id: string, updater: (tab: DocTab) => DocTab) => {
+      commitTabs(tabsRef.current.map((tab) => (tab.id === id ? updater(tab) : tab)));
+    },
+    [commitTabs],
+  );
+
+  const setTabDirty = useCallback(
+    (id: string, dirty: boolean) => {
+      updateTab(id, (tab) => (tab.dirty === dirty ? tab : { ...tab, dirty }));
+    },
+    [updateTab],
+  );
+
+  const closeTab = useCallback(
+    (id: string) => {
+      const current = tabsRef.current;
+      const index = current.findIndex((tab) => tab.id === id);
+      if (index < 0) return;
+      const next = current.filter((tab) => tab.id !== id);
+      commitTabs(next);
+      if (activeTabId === id) {
+        const neighbor = next[index] ?? next[index - 1] ?? null;
+        setActiveTabId(neighbor?.id ?? null);
+      }
+    },
+    [activeTabId, commitTabs],
+  );
+
+  const activate = useCallback((id: string) => {
+    setActiveTabId(id);
+  }, []);
+
+  const ensureConnected = useCallback(
+    async (connectionId: string): Promise<ConnectionRuntime | null> => {
+      const runtime = runtimesRef.current[connectionId];
+      if (!runtime) {
+        notify("Connection profile not found.", "error");
+        return null;
+      }
+      if (runtime.status === "connected") return runtime;
+      const ok = await connect(connectionId);
+      return ok ? runtimesRef.current[connectionId] : null;
+    },
+    [connect, notify],
+  );
+
+  const openQueryTab = useCallback(
+    async (connectionId: string, database?: string | null, sql = "") => {
+      const runtime = await ensureConnected(connectionId);
+      if (!runtime) return null;
+      const db = database ?? defaultDatabase(connectionId);
+      if (!db) {
+        notify("This connection has no database to query.", "error");
+        return null;
+      }
+      const tab: QueryDocTab = {
+        id: newId("tab"),
+        kind: "query",
+        title: `Query ${queryCounter.current++}`,
+        dirty: sql.length > 0,
+        connectionId,
+        database: db,
+        sql,
+      };
+      commitTabs([...tabsRef.current, tab]);
+      activate(tab.id);
+      return tab;
+    },
+    [activate, commitTabs, defaultDatabase, ensureConnected, notify],
+  );
+
+  const openTableData = useCallback(
+    async (connectionId: string, database: string, table: string, objectKind: "table" | "view" = "table") => {
+      const runtime = await ensureConnected(connectionId);
+      if (!runtime) return null;
+      const existing = tabsRef.current.find(
+        (tab): tab is TableDataDocTab =>
+          tab.kind === "table-data" &&
+          tab.connectionId === connectionId &&
+          tab.database === database &&
+          tab.table === table,
+      );
+      if (existing) {
+        activate(existing.id);
+        return existing;
+      }
+      const tab: TableDataDocTab = {
+        id: newId("tab"),
+        kind: "table-data",
+        title: table,
+        dirty: false,
+        connectionId,
+        database,
+        table,
+        objectKind,
+      };
+      commitTabs([...tabsRef.current, tab]);
+      activate(tab.id);
+      return tab;
+    },
+    [activate, commitTabs, ensureConnected],
+  );
+
+  const openDesigner = useCallback(
+    async (connectionId: string, database: string, table: string | null) => {
+      const runtime = await ensureConnected(connectionId);
+      if (!runtime) return null;
+      if (table) {
+        const existing = tabsRef.current.find(
+          (tab): tab is DesignerDocTab =>
+            tab.kind === "designer" &&
+            tab.connectionId === connectionId &&
+            tab.database === database &&
+            tab.table === table,
+        );
+        if (existing) {
+          activate(existing.id);
+          return existing;
+        }
+      }
+      const tab: DesignerDocTab = {
+        id: newId("tab"),
+        kind: "designer",
+        title: table ? `${table} — design` : "New table",
+        dirty: false,
+        connectionId,
+        database,
+        table,
+      };
+      commitTabs([...tabsRef.current, tab]);
+      activate(tab.id);
+      return tab;
+    },
+    [activate, commitTabs, ensureConnected],
+  );
+
+  const openMongoCollection = useCallback(
+    async (connectionId: string, database: string, collection: string) => {
+      const runtime = await ensureConnected(connectionId);
+      if (!runtime) return null;
+      const existing = tabsRef.current.find(
+        (tab): tab is MongoDocTab =>
+          tab.kind === "mongo-collection" &&
+          tab.connectionId === connectionId &&
+          tab.database === database &&
+          tab.collection === collection,
+      );
+      if (existing) {
+        activate(existing.id);
+        return existing;
+      }
+      const tab: MongoDocTab = {
+        id: newId("tab"),
+        kind: "mongo-collection",
+        title: collection,
+        dirty: false,
+        connectionId,
+        database,
+        collection,
+      };
+      commitTabs([...tabsRef.current, tab]);
+      activate(tab.id);
+      return tab;
+    },
+    [activate, commitTabs, ensureConnected],
+  );
+
+  /* --------------------------------------------------------------- prefs */
+
+  const setSidebarWidth = useCallback((value: number) => {
+    setSidebarWidthState(Math.min(460, Math.max(200, Math.round(value))));
+  }, []);
+  const setTerminalHeight = useCallback((value: number) => {
+    setTerminalHeightState(Math.min(640, Math.max(140, Math.round(value))));
+  }, []);
+  const setTerminalOpen = useCallback((value: boolean | ((current: boolean) => boolean)) => {
+    setTerminalOpenState(value);
+  }, []);
+  const requestTerminal = useCallback((profileId: string | null) => {
+    terminalNonce.current += 1;
+    setTerminalRequest({ profileId, nonce: terminalNonce.current });
+    setTerminalOpenState(true);
+  }, []);
+  const setPageSize = useCallback((value: number) => {
+    setPageSizeState(value);
+  }, []);
+
+  const prefsTimer = useRef<number | null>(null);
+  useEffect(() => {
+    if (prefsTimer.current !== null) window.clearTimeout(prefsTimer.current);
+    prefsTimer.current = window.setTimeout(() => {
+      savePrefs({ sidebarWidth, terminalHeight, pageSize, terminalOpen });
+    }, 250);
+    return () => {
+      if (prefsTimer.current !== null) window.clearTimeout(prefsTimer.current);
+    };
+  }, [sidebarWidth, terminalHeight, pageSize, terminalOpen]);
+
+  const profileById = useCallback(
+    (id: string) => profiles.find((profile) => profile.id === id),
+    [profiles],
+  );
+
+  const activeTab = useMemo(
+    () => tabs.find((tab) => tab.id === activeTabId) ?? null,
+    [tabs, activeTabId],
+  );
+
+  const value = useMemo<AppStore>(
+    () => ({
+      profiles,
+      profilesLoading,
+      profilesError,
+      refreshProfiles,
+      runtimes,
+      connect,
+      disconnect,
+      refreshNamespaces,
+      loadNamespace,
+      reloadNamespace,
+      setNamespaceExpanded,
+      setConnectionExpanded,
+      tabs,
+      activeTabId,
+      activeTab,
+      setActiveTabId,
+      updateTab,
+      setTabDirty,
+      closeTab,
+      openQueryTab,
+      openTableData,
+      openDesigner,
+      openMongoCollection,
+      sidebarWidth,
+      setSidebarWidth,
+      terminalOpen,
+      setTerminalOpen,
+      terminalHeight,
+      setTerminalHeight,
+      terminalRequest,
+      requestTerminal,
+      pageSize,
+      setPageSize,
+      paletteOpen,
+      setPaletteOpen,
+      appInfo,
+      profileById,
+      defaultDatabase,
+    }),
+    [
+      profiles,
+      profilesLoading,
+      profilesError,
+      refreshProfiles,
+      runtimes,
+      connect,
+      disconnect,
+      refreshNamespaces,
+      loadNamespace,
+      reloadNamespace,
+      setNamespaceExpanded,
+      setConnectionExpanded,
+      tabs,
+      activeTabId,
+      activeTab,
+      updateTab,
+      setTabDirty,
+      closeTab,
+      openQueryTab,
+      openTableData,
+      openDesigner,
+      openMongoCollection,
+      sidebarWidth,
+      setSidebarWidth,
+      terminalOpen,
+      setTerminalOpen,
+      terminalHeight,
+      setTerminalHeight,
+      terminalRequest,
+      requestTerminal,
+      pageSize,
+      setPageSize,
+      paletteOpen,
+      appInfo,
+      profileById,
+      defaultDatabase,
+    ],
+  );
+
+  return <AppContext.Provider value={value}>{children}</AppContext.Provider>;
+}
+
+export function useApp(): AppStore {
+  const context = useContext(AppContext);
+  if (!context) throw new Error("useApp must be used inside AppProvider");
+  return context;
+}

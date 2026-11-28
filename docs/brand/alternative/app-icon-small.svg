@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>keizquery app icon, small variant</title>
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1e252f"/><stop offset="1" stop-color="#0a0d12"/>
+    </linearGradient>
+    <linearGradient id="db" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f9cd8b"/><stop offset="0.45" stop-color="#e8a33d"/><stop offset="1" stop-color="#c07f22"/>
+    </linearGradient>
+    <clipPath id="body">
+      <path d="M300 380 L300 660 A180 60 0 0 0 660 660 L660 380 Z"/>
+    </clipPath>
+  </defs>
+
+  <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#tile)"/>
+  <rect x="101.5" y="101.5" width="821" height="821" rx="184.5" fill="none" stroke="#ffffff" stroke-opacity="0.08" stroke-width="3"/>
+
+  <path d="M300 380 L300 660 A180 60 0 0 0 660 660 L660 380 Z" fill="url(#db)"/>
+  <g clip-path="url(#body)" fill="none" stroke="#0b0e13" stroke-opacity="0.85" stroke-width="30">
+    <path d="M300 540 A180 60 0 0 0 660 540"/>
+  </g>
+  <ellipse cx="480" cy="380" rx="180" ry="60" fill="#ffd79a"/>
+  <ellipse cx="480" cy="380" rx="180" ry="60" fill="none" stroke="#0b0e13" stroke-opacity="0.38" stroke-width="10"/>
+
+  <path d="M712 416 L800 512 L712 608" fill="none" stroke="#e6ebf2" stroke-width="68" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

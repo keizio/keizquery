@@ -1,0 +1,898 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  Clock,
+  Copy,
+  Download,
+  FileCode,
+  History,
+  Info,
+  ListTree,
+  LoaderCircle,
+  Play,
+  Plus,
+  Save,
+  Square,
+  Table2,
+  Trash,
+  X,
+} from "lucide-react";
+import clsx from "clsx";
+import {
+  executeQuery,
+  getTableSchema,
+  toIpcError,
+  type IpcError,
+  type QueryResult,
+  type TableSchema,
+} from "../../lib/ipc";
+import { copyText } from "../../lib/clipboard";
+import { rowsToCsv } from "../../lib/cells";
+import { formatCount, formatDuration, formatTime, truncate } from "../../lib/format";
+import {
+  loadHistory,
+  loadSnippets,
+  newId,
+  persistSnippets,
+  pushHistory,
+  type HistoryEntry,
+  type Snippet,
+} from "../../lib/storage";
+import { useApp, type QueryDocTab } from "../../state/app";
+import { useToast } from "../ui/Toast";
+import { Dialog } from "../ui/Dialog";
+import { ConfirmDialog } from "../ui/ConfirmDialog";
+import { EmptyState, ErrorState, Spinner } from "../ui/Feedback";
+import { ResultGrid } from "./ResultGrid";
+import { SqlEditor, type SqlEditorHandle } from "./SqlEditor";
+import { ExportDialog } from "../transfer/ExportDialog";
+
+const schemaCache = new Map<string, Promise<TableSchema>>();
+
+function tableSchema(connectionId: string, database: string, table: string) {
+  const key = `${connectionId}\u0000${database}\u0000${table}`;
+  const cached = schemaCache.get(key);
+  if (cached) return cached;
+  const promise = getTableSchema(connectionId, database, table).catch((error) => {
+    schemaCache.delete(key);
+    throw error;
+  });
+  schemaCache.set(key, promise);
+  return promise;
+}
+
+export function invalidateSchemaCache(connectionId?: string, database?: string) {
+  for (const key of Array.from(schemaCache.keys())) {
+    const [conn, db] = key.split("\u0000");
+    if (
+      (connectionId === undefined || conn === connectionId) &&
+      (database === undefined || db === database)
+    ) {
+      schemaCache.delete(key);
+    }
+  }
+}
+
+export function QueryTab({ tab }: { tab: QueryDocTab }) {
+  const {
+    profiles,
+    runtimes,
+    updateTab,
+    loadNamespace,
+    activeTabId,
+  } = useApp();
+  const { notify } = useToast();
+  const profile = profiles.find((item) => item.id === tab.connectionId);
+  const runtime = runtimes[tab.connectionId];
+  const namespace = runtime?.namespaces.find((entry) => entry.name === tab.database);
+
+  const [sqlText, setSqlText] = useState(tab.sql);
+  const sqlRef = useRef(tab.sql);
+  const [result, setResult] = useState<QueryResult | null>(null);
+  const [error, setError] = useState<IpcError | null>(null);
+  const [running, setRunning] = useState(false);
+  const [runNote, setRunNote] = useState<string | null>(null);
+  const [activePane, setActivePane] = useState<"result" | "messages">("result");
+  const [panel, setPanel] = useState<"history" | "snippets" | null>(null);
+  const [history, setHistory] = useState<HistoryEntry[]>(() => loadHistory());
+  const [snippets, setSnippets] = useState<Snippet[]>(() => loadSnippets());
+  const [historyFilter, setHistoryFilter] = useState("");
+  const [saveSnippet, setSaveSnippet] = useState(false);
+  const [snippetName, setSnippetName] = useState("");
+  const [deleteSnippet, setDeleteSnippet] = useState<Snippet | null>(null);
+  const [exportOpen, setExportOpen] = useState(false);
+  const [editorHeight, setEditorHeight] = useState(280);
+  const [schema, setSchema] = useState<Record<string, string[]>>({});
+  const editorRef = useRef<SqlEditorHandle>(null);
+  const runToken = useRef(0);
+  const cancelled = useRef(false);
+  const dirtyRef = useRef(tab.dirty);
+  const dragRef = useRef<{ startY: number; startHeight: number } | null>(null);
+
+  useEffect(() => {
+    if (!namespace?.loaded && !namespace?.loading) {
+      void loadNamespace(tab.connectionId, tab.database);
+    }
+  }, [namespace?.loaded, namespace?.loading, loadNamespace, tab.connectionId, tab.database]);
+
+  useEffect(() => {
+    if (panel === "history") setHistory(loadHistory());
+    if (panel === "snippets") setSnippets(loadSnippets());
+  }, [panel]);
+
+  useEffect(() => {
+    dirtyRef.current = tab.dirty;
+  }, [tab.dirty]);
+
+  const objectSignature = useMemo(
+    () =>
+      (namespace?.objects ?? [])
+        .filter((object) => object.kind === "table" || object.kind === "view")
+        .map((object) => object.name)
+        .join("\u0000"),
+    [namespace?.objects],
+  );
+
+  useEffect(() => {
+    if (!objectSignature) return;
+    const names = objectSignature.split("\u0000").filter(Boolean);
+    let cancelledEffect = false;
+    setSchema((current) => {
+      const next = { ...current };
+      for (const name of names) if (!(name in next)) next[name] = [];
+      return next;
+    });
+    const toLoad = names.slice(0, 80);
+    void (async () => {
+      for (let index = 0; index < toLoad.length; index += 6) {
+        if (cancelledEffect) return;
+        const batch = toLoad.slice(index, index + 6);
+        const loaded = await Promise.allSettled(
+          batch.map((name) => tableSchema(tab.connectionId, tab.database, name)),
+        );
+        if (cancelledEffect) return;
+        setSchema((current) => {
+          let changed = false;
+          const next = { ...current };
+          loaded.forEach((outcome, offset) => {
+            if (outcome.status !== "fulfilled") return;
+            const name = batch[offset];
+            const columns = outcome.value.columns.map((column) => column.name);
+            const previous = next[name];
+            if (!previous || previous.join("\u0000") !== columns.join("\u0000")) {
+              next[name] = columns;
+              changed = true;
+            }
+            next[`${tab.database}.${name}`] = columns;
+          });
+          return changed ? next : current;
+        });
+      }
+    })();
+    return () => {
+      cancelledEffect = true;
+    };
+  }, [objectSignature, tab.connectionId, tab.database]);
+
+  const changeSql = (next: string) => {
+    sqlRef.current = next;
+    setSqlText(next);
+    // Keep keystrokes local; one context update on the first edit is enough to
+    // show the dirty dot without re-rendering every open tab.
+    if (!dirtyRef.current) {
+      dirtyRef.current = true;
+      updateTab(tab.id, (current) =>
+        current.kind === "query" ? { ...current, dirty: true } : current,
+      );
+    }
+  };
+
+  const statementForRun = (source: "all" | "selection"): string | null => {
+    if (source === "selection") {
+      const selection = editorRef.current?.getSelection() ?? "";
+      if (!selection.trim()) {
+        notify("Select some SQL first, or use Run all.", "info");
+        return null;
+      }
+      return selection;
+    }
+    return editorRef.current?.getAll() ?? sqlText;
+  };
+
+  const run = async (source: "all" | "selection", explain = false) => {
+    if (running) {
+      notify("A statement is already running. Press Stop to stop waiting.", "info");
+      return;
+    }
+    const sql = statementForRun(source);
+    if (!sql || !sql.trim()) {
+      notify("Nothing to run.", "info");
+      return;
+    }
+    const token = ++runToken.current;
+    cancelled.current = false;
+    setRunning(true);
+    setError(null);
+    setRunNote(null);
+    const sqlToRun = explain
+      ? profile?.dialect === "postgres"
+        ? `EXPLAIN (FORMAT JSON) ${sql}`
+        : `EXPLAIN FORMAT=JSON ${sql}`
+      : sql;
+    const started = performance.now();
+    try {
+      const next = await executeQuery(tab.connectionId, tab.database, sqlToRun);
+      if (token !== runToken.current || cancelled.current) return;
+      setResult(next);
+      setActivePane(next.columns.length > 0 ? "result" : "messages");
+      const currentText = sqlRef.current;
+      const stillDirty = currentText !== sql;
+      dirtyRef.current = stillDirty;
+      updateTab(tab.id, (current) =>
+        current.kind === "query"
+          ? { ...current, sql: currentText, dirty: stillDirty }
+          : current,
+      );
+      const entry: HistoryEntry = {
+        id: newId("hist"),
+        sql: explain ? `EXPLAIN ${sql}` : sql,
+        connectionId: tab.connectionId,
+        connectionName: profile?.name ?? "Unknown",
+        database: tab.database,
+        at: Date.now(),
+        durationMs: next.durationMs,
+        rows: next.rowCount,
+        ok: true,
+      };
+      setHistory(pushHistory(entry));
+    } catch (caught) {
+      if (token !== runToken.current || cancelled.current) return;
+      const ipcError = toIpcError(caught);
+      setError(ipcError);
+      setActivePane("messages");
+      setHistory(
+        pushHistory({
+          id: newId("hist"),
+          sql,
+          connectionId: tab.connectionId,
+          connectionName: profile?.name ?? "Unknown",
+          database: tab.database,
+          at: Date.now(),
+          durationMs: performance.now() - started,
+          rows: 0,
+          ok: false,
+          error: `${ipcError.code}: ${ipcError.message}`,
+        }),
+      );
+    } finally {
+      if (token === runToken.current) setRunning(false);
+    }
+  };
+
+  const runRef = useRef(run);
+  runRef.current = run;
+
+  useEffect(() => {
+    if (activeTabId !== tab.id) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (!(event.metaKey || event.ctrlKey) || event.key !== "Enter") return;
+      if (document.querySelector(".dialog-backdrop, .palette-backdrop, .context-menu")) return;
+      const target = event.target;
+      if (target instanceof HTMLElement && target.closest(".cm-editor")) return;
+      event.preventDefault();
+      void runRef.current(event.shiftKey ? "selection" : "all");
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [activeTabId, tab.id]);
+
+  const stop = () => {
+    if (!running) return;
+    cancelled.current = true;
+    runToken.current += 1;
+    setRunning(false);
+    setRunNote(
+      "Stopped waiting for the result. The IPC contract has no cancel command, so the server may still be executing the statement.",
+    );
+    notify("Stopped waiting for the server.", "info");
+  };
+
+  const loadSql = (sql: string) => {
+    sqlRef.current = sql;
+    setSqlText(sql);
+    dirtyRef.current = true;
+    updateTab(tab.id, (current) =>
+      current.kind === "query" ? { ...current, sql, dirty: true } : current,
+    );
+    editorRef.current?.focus();
+  };
+
+  const copySql = async (sql: string) => {
+    try {
+      await copyText(sql);
+      notify("SQL copied.", "success");
+    } catch (caught) {
+      notify("Copy failed.", "error", String(caught));
+    }
+  };
+
+  const saveCurrentSnippet = () => {
+    const name = snippetName.trim();
+    if (!name) return;
+    const snippet: Snippet = {
+      id: newId("snip"),
+      name,
+      sql: sqlText,
+      dialect: profile?.dialect ?? "any",
+      createdAt: Date.now(),
+    };
+    const next = [snippet, ...snippets].slice(0, 200);
+    setSnippets(next);
+    persistSnippets(next);
+    setSaveSnippet(false);
+    setSnippetName("");
+    notify(`Saved snippet “${name}”.`, "success");
+  };
+
+  const removeSnippet = (snippet: Snippet) => {
+    const next = snippets.filter((item) => item.id !== snippet.id);
+    setSnippets(next);
+    persistSnippets(next);
+    setDeleteSnippet(null);
+    notify("Snippet deleted.", "success");
+  };
+
+  const filteredHistory = useMemo(() => {
+    const query = historyFilter.trim().toLowerCase();
+    if (!query) return history;
+    return history.filter(
+      (entry) =>
+        entry.sql.toLowerCase().includes(query) ||
+        entry.connectionName.toLowerCase().includes(query) ||
+        entry.database.toLowerCase().includes(query),
+    );
+  }, [history, historyFilter]);
+
+  const startResize = (event: React.PointerEvent) => {
+    event.preventDefault();
+    dragRef.current = { startY: event.clientY, startHeight: editorHeight };
+    const move = (moveEvent: PointerEvent) => {
+      if (!dragRef.current) return;
+      const delta = moveEvent.clientY - dragRef.current.startY;
+      setEditorHeight(Math.min(640, Math.max(120, dragRef.current.startHeight + delta)));
+    };
+    const up = () => {
+      dragRef.current = null;
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+  };
+
+  const noticeCount = result?.notices.length ?? 0;
+
+  return (
+    <div className="doc query-doc">
+      <div className="doc-toolbar">
+        <span className="doc-context">
+          <span className="doc-context-name">{profile?.name ?? "Missing connection"}</span>
+          <span className="doc-context-sep">/</span>
+          <span className="mono">{tab.database}</span>
+          {profile?.readOnly ? <span className="mini-badge">RO</span> : null}
+        </span>
+        <span className="spacer" />
+        <button
+          type="button"
+          className="btn btn-sm btn-primary"
+          onClick={() => void run("all")}
+          disabled={running}
+          title="Run all (⌘↵)"
+        >
+          {running ? <LoaderCircle size={13} className="spin" /> : <Play size={13} />}
+          Run all
+        </button>
+        <button
+          type="button"
+          className="btn btn-sm"
+          onClick={() => void run("selection")}
+          disabled={running}
+          title="Run selection (⇧⌘↵)"
+        >
+          <Play size={13} />
+          Run selection
+        </button>
+        <button
+          type="button"
+          className="btn btn-sm"
+          onClick={() => void run("all", true)}
+          disabled={running || profile?.dialect === "mongodb"}
+          title="Explain plan for the whole editor"
+        >
+          <ListTree size={13} />
+          Explain
+        </button>
+        {running ? (
+          <button type="button" className="btn btn-sm btn-danger-ghost" onClick={stop}>
+            <Square size={12} />
+            Stop
+          </button>
+        ) : null}
+        <span className="toolbar-divider" />
+        <button
+          type="button"
+          className={clsx("icon-button", panel === "history" && "icon-button-active")}
+          aria-label="Query history"
+          title="Query history"
+          aria-pressed={panel === "history"}
+          onClick={() => setPanel(panel === "history" ? null : "history")}
+        >
+          <History size={14} />
+        </button>
+        <button
+          type="button"
+          className={clsx("icon-button", panel === "snippets" && "icon-button-active")}
+          aria-label="Saved snippets"
+          title="Saved snippets"
+          aria-pressed={panel === "snippets"}
+          onClick={() => setPanel(panel === "snippets" ? null : "snippets")}
+        >
+          <FileCode size={14} />
+        </button>
+        <button
+          type="button"
+          className="icon-button"
+          aria-label="Save snippet"
+          title="Save snippet"
+          onClick={() => {
+            setSnippetName(truncate(sqlText.trim().split("\n")[0] || "Snippet", 48));
+            setSaveSnippet(true);
+          }}
+          disabled={!sqlText.trim()}
+        >
+          <Save size={14} />
+        </button>
+        <button
+          type="button"
+          className="icon-button"
+          aria-label="Export result"
+          title="Export result"
+          onClick={() => setExportOpen(true)}
+          disabled={!result || result.columns.length === 0}
+        >
+          <Download size={14} />
+        </button>
+      </div>
+
+      <div className={clsx("query-body", panel && "query-body-with-panel")}>
+        <div className="query-main">
+          <div className="editor-pane" style={{ height: editorHeight }}>
+            <SqlEditor
+              ref={editorRef}
+              value={sqlText}
+              dialect={profile?.dialect ?? "mysql"}
+              schema={schema}
+              onChange={changeSql}
+              onBlur={(next) => {
+                sqlRef.current = next;
+                updateTab(tab.id, (current) =>
+                  current.kind === "query" ? { ...current, sql: next } : current,
+                );
+              }}
+              onRun={(source) => void run(source)}
+            />
+          </div>
+          <div
+            className="split-handle"
+            role="separator"
+            aria-orientation="horizontal"
+            aria-label="Resize editor and results"
+            onPointerDown={startResize}
+          />
+          <div className="result-pane">
+            <div className="pane-tabs" role="tablist" aria-label="Query output">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activePane === "result"}
+                className={clsx("pane-tab", activePane === "result" && "pane-tab-active")}
+                onClick={() => setActivePane("result")}
+              >
+                <Table2 size={12} />
+                Result
+                {result ? <span className="pane-count">{formatCount(result.rowCount, "rows")}</span> : null}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activePane === "messages"}
+                className={clsx("pane-tab", activePane === "messages" && "pane-tab-active")}
+                onClick={() => setActivePane("messages")}
+              >
+                Messages
+                {noticeCount > 0 ? <span className="pane-count">{noticeCount}</span> : null}
+                {error ? <span className="dot dot-danger" aria-label="Error" /> : null}
+              </button>
+              <span className="spacer" />
+              {result ? (
+                <span className="result-meta">
+                  {formatDuration(result.durationMs)} · {result.statements} statement
+                  {result.statements === 1 ? "" : "s"}
+                  {result.affectedRows > 0 ? ` · ${formatCount(result.affectedRows, "affected")}` : ""}
+                </span>
+              ) : null}
+              {result && result.columns.length > 0 ? (
+                <button
+                  type="button"
+                  className="icon-button icon-button-xs"
+                  aria-label="Copy result as CSV"
+                  title="Copy result as CSV"
+                  onClick={() => {
+                    void copyText(rowsToCsv(result.columns, result.rows))
+                      .then(() => notify("Result copied as CSV.", "success"))
+                      .catch((caught) => notify("Copy failed.", "error", String(caught)));
+                  }}
+                >
+                  <Copy size={12} />
+                </button>
+              ) : null}
+            </div>
+
+            {running ? (
+              <div className="running-bar" role="status">
+                <Spinner size={13} />
+                <span>Running…</span>
+                <span className="running-hint">⌘↵ runs all · ⇧⌘↵ runs the selection</span>
+              </div>
+            ) : null}
+
+            {runNote ? (
+              <div className="notice-bar" role="status">
+                <Info size={13} aria-hidden="true" />
+                <span>{runNote}</span>
+                <button
+                  type="button"
+                  className="icon-button icon-button-xs"
+                  aria-label="Dismiss note"
+                  onClick={() => setRunNote(null)}
+                >
+                  <X size={11} />
+                </button>
+              </div>
+            ) : null}
+
+            <div className="result-content">
+              {activePane === "result" ? (
+                error ? (
+                  <ErrorState error={error} compact />
+                ) : result ? (
+                  <ResultGrid columns={result.columns} rows={result.rows} />
+                ) : (
+                  <EmptyState
+                    compact
+                    icon={<Play size={22} />}
+                    title="Run the query to see rows"
+                    message="⌘↵ runs everything. Select SQL and press ⇧⌘↵ to run only that part."
+                    action={
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => editorRef.current?.focus()}
+                      >
+                        Focus editor
+                      </button>
+                    }
+                  />
+                )
+              ) : (
+                <MessagesPane result={result} error={error} runNote={runNote} />
+              )}
+            </div>
+          </div>
+        </div>
+
+        {panel ? (
+          <aside className="query-panel" aria-label={panel === "history" ? "Query history" : "Snippets"}>
+            <div className="pane-tabs">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={panel === "history"}
+                className={clsx("pane-tab", panel === "history" && "pane-tab-active")}
+                onClick={() => setPanel("history")}
+              >
+                <History size={12} /> History
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={panel === "snippets"}
+                className={clsx("pane-tab", panel === "snippets" && "pane-tab-active")}
+                onClick={() => setPanel("snippets")}
+              >
+                <FileCode size={12} /> Snippets
+              </button>
+              <span className="spacer" />
+              <button
+                type="button"
+                className="icon-button icon-button-xs"
+                aria-label="Close side panel"
+                onClick={() => setPanel(null)}
+              >
+                <X size={12} />
+              </button>
+            </div>
+
+            {panel === "history" ? (
+              <>
+                <div className="panel-filter">
+                  <input
+                    className="input input-sm"
+                    value={historyFilter}
+                    onChange={(event) => setHistoryFilter(event.target.value)}
+                    placeholder="Filter history"
+                    aria-label="Filter query history"
+                  />
+                </div>
+                <div className="panel-scroll">
+                  {filteredHistory.length === 0 ? (
+                    <EmptyState
+                      compact
+                      title={history.length === 0 ? "No history yet" : "No matches"}
+                      message={
+                        history.length === 0
+                          ? "Runs are stored locally, last 100."
+                          : "Try another word."
+                      }
+                    />
+                  ) : (
+                    filteredHistory.map((entry) => (
+                      <div key={entry.id} className="history-item">
+                        <div className="history-meta">
+                          <span
+                            className={clsx("dot", entry.ok ? "dot-ok" : "dot-danger")}
+                            aria-label={entry.ok ? "Succeeded" : "Failed"}
+                          />
+                          <span className="history-conn">
+                            {entry.connectionName}/{entry.database}
+                          </span>
+                          <span className="history-time">{formatTime(entry.at)}</span>
+                        </div>
+                        <pre className="history-sql">{truncate(entry.sql.replace(/\s+/g, " "), 160)}</pre>
+                        <div className="history-meta history-stats">
+                          <span>
+                            <Clock size={10} /> {formatDuration(entry.durationMs)}
+                          </span>
+                          <span>{formatCount(entry.rows, "rows")}</span>
+                          <span className="spacer" />
+                          <button
+                            type="button"
+                            className="link-button"
+                            onClick={() => loadSql(entry.sql)}
+                          >
+                            Load
+                          </button>
+                          <button
+                            type="button"
+                            className="icon-button icon-button-xs"
+                            aria-label="Copy SQL"
+                            onClick={() => void copySql(entry.sql)}
+                          >
+                            <Copy size={11} />
+                          </button>
+                        </div>
+                        {entry.error ? <div className="history-error">{entry.error}</div> : null}
+                      </div>
+                    ))
+                  )}
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="panel-filter">
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => {
+                      setSnippetName("");
+                      setSaveSnippet(true);
+                    }}
+                    disabled={!sqlText.trim()}
+                  >
+                    <Plus size={12} /> Save current SQL
+                  </button>
+                </div>
+                <div className="panel-scroll">
+                  {snippets.length === 0 ? (
+                    <EmptyState
+                      compact
+                      title="No snippets"
+                      message="Save a query you reuse; snippets stay in localStorage."
+                    />
+                  ) : (
+                    snippets.map((snippet) => (
+                      <div key={snippet.id} className="history-item">
+                        <div className="history-meta">
+                          <strong className="snippet-name">{snippet.name}</strong>
+                          <span className="history-time">{snippet.dialect}</span>
+                        </div>
+                        <pre className="history-sql">
+                          {truncate(snippet.sql.replace(/\s+/g, " "), 140)}
+                        </pre>
+                        <div className="history-meta history-stats">
+                          <span>{formatTime(snippet.createdAt)}</span>
+                          <span className="spacer" />
+                          <button
+                            type="button"
+                            className="link-button"
+                            onClick={() => loadSql(snippet.sql)}
+                          >
+                            Load
+                          </button>
+                          <button
+                            type="button"
+                            className="icon-button icon-button-xs"
+                            aria-label={`Copy ${snippet.name}`}
+                            onClick={() => void copySql(snippet.sql)}
+                          >
+                            <Copy size={11} />
+                          </button>
+                          <button
+                            type="button"
+                            className="icon-button icon-button-xs"
+                            aria-label={`Delete ${snippet.name}`}
+                            onClick={() => setDeleteSnippet(snippet)}
+                          >
+                            <Trash size={11} />
+                          </button>
+                        </div>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </>
+            )}
+          </aside>
+        ) : null}
+      </div>
+
+      {saveSnippet ? (
+        <Dialog
+          title="Save snippet"
+          subtitle="Stored in localStorage on this machine."
+          onClose={() => setSaveSnippet(false)}
+          width={420}
+          footer={
+            <>
+              <button type="button" className="btn" onClick={() => setSaveSnippet(false)}>
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={saveCurrentSnippet}
+                disabled={!snippetName.trim() || !sqlText.trim()}
+              >
+                Save snippet
+              </button>
+            </>
+          }
+        >
+          <label className="field">
+            <span className="field-label">Name</span>
+            <input
+              className="input"
+              value={snippetName}
+              onChange={(event) => setSnippetName(event.target.value)}
+              data-autofocus
+              onKeyDown={(event) => {
+                if (event.key === "Enter") saveCurrentSnippet();
+              }}
+            />
+          </label>
+          <pre className="mono snippet-preview">{truncate(sqlText, 400)}</pre>
+        </Dialog>
+      ) : null}
+
+      {deleteSnippet ? (
+        <ConfirmDialog
+          title={`Delete snippet “${deleteSnippet.name}”?`}
+          tone="danger"
+          confirmLabel="Delete snippet"
+          message="It is removed from local storage. The SQL in the editor stays."
+          onConfirm={() => removeSnippet(deleteSnippet)}
+          onClose={() => setDeleteSnippet(null)}
+        />
+      ) : null}
+
+      {exportOpen && result ? (
+        <ExportDialog
+          connectionId={tab.connectionId}
+          database={tab.database}
+          table={null}
+          result={{
+            columns: result.columns,
+            rows: result.rows,
+            label: tab.title,
+          }}
+          onClose={() => setExportOpen(false)}
+        />
+      ) : null}
+    </div>
+  );
+}
+
+function MessagesPane({
+  result,
+  error,
+  runNote,
+}: {
+  result: QueryResult | null;
+  error: IpcError | null;
+  runNote: string | null;
+}) {
+  if (error) {
+    return (
+      <div className="messages-pane">
+        <div className="inline-error" role="alert">
+          <strong className="mono">{error.code}</strong>
+          <span>{error.message}</span>
+          {error.detail ? <pre className="error-detail-pre">{error.detail}</pre> : null}
+        </div>
+        {runNote ? <div className="notice-bar">{runNote}</div> : null}
+      </div>
+    );
+  }
+  if (!result) {
+    return (
+      <EmptyState
+        compact
+        icon={<Info size={22} />}
+        title="No messages"
+        message="Execution time, affected rows and server notices appear here."
+      />
+    );
+  }
+  return (
+    <div className="messages-pane">
+      <dl className="message-grid">
+        <div>
+          <dt>Duration</dt>
+          <dd>{formatDuration(result.durationMs)}</dd>
+        </div>
+        <div>
+          <dt>Statements</dt>
+          <dd>{result.statements}</dd>
+        </div>
+        <div>
+          <dt>Rows returned</dt>
+          <dd>{result.rowCount.toLocaleString()}</dd>
+        </div>
+        <div>
+          <dt>Affected rows</dt>
+          <dd>{result.affectedRows.toLocaleString()}</dd>
+        </div>
+        <div>
+          <dt>Last insert id</dt>
+          <dd className="mono">{result.lastInsertId ?? "—"}</dd>
+        </div>
+        <div>
+          <dt>Notices</dt>
+          <dd>{result.notices.length}</dd>
+        </div>
+      </dl>
+      {result.notices.length > 0 ? (
+        <ul className="notice-list">
+          {result.notices.map((notice, index) => (
+            <li key={index}>
+              <Info size={12} aria-hidden="true" />
+              <span>{notice}</span>
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p className="muted-note">No server notices.</p>
+      )}
+      {runNote ? <div className="notice-bar">{runNote}</div> : null}
+    </div>
+  );
+}

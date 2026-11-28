@@ -1,0 +1,1231 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  ArrowDown,
+  ArrowUp,
+  CircleExclamationPoint,
+  Copy,
+  Download,
+  Eye,
+  FileBraces,
+  Filter,
+  KeyRound,
+  LoaderCircle,
+  Pencil,
+  Plus,
+  RefreshCw,
+  Rows3,
+  Save,
+  Table2,
+  Trash,
+  Upload,
+  X,
+} from "lucide-react";
+import clsx from "clsx";
+import {
+  deleteRow as deleteRowCommand,
+  fetchRows,
+  getTableSchema,
+  insertRow,
+  toIpcError,
+  updateRow,
+  type Cell,
+  type Filter as RowFilter,
+  type IpcError,
+  type ResultColumn,
+  type TablePage,
+  type TableSchema,
+} from "../../lib/ipc";
+import {
+  cellClassName,
+  cellEditText,
+  cellText,
+  coerceCell,
+  rowToCsv,
+  rowToJson,
+  rowsToCsv,
+  rowsToJson,
+} from "../../lib/cells";
+import { copyText } from "../../lib/clipboard";
+import { formatDuration } from "../../lib/format";
+import { newId } from "../../lib/storage";
+import { useApp, type TableDataDocTab } from "../../state/app";
+import { useToast } from "../ui/Toast";
+import { ContextMenu, type MenuItem } from "../ui/ContextMenu";
+import { ConfirmDialog } from "../ui/ConfirmDialog";
+import { EmptyState, ErrorState } from "../ui/Feedback";
+import { CellViewer, type ViewerCell } from "./CellViewer";
+import { FilterBuilder, FILTER_OPS, type DraftFilter } from "./FilterBuilder";
+import { ExportDialog } from "../transfer/ExportDialog";
+import { ImportDialog } from "../transfer/ImportDialog";
+
+interface InsertRow {
+  id: string;
+  values: Record<string, Cell>;
+}
+
+interface DisplayRow {
+  key: string;
+  kind: "existing" | "insert";
+  index: number;
+  cells: Cell[];
+  deleted: boolean;
+  dirty: boolean;
+}
+
+interface CellMenu {
+  x: number;
+  y: number;
+  rowKey: string;
+  column: string;
+}
+
+interface RowMenu {
+  x: number;
+  y: number;
+  rowKey: string;
+}
+
+type SortState = { column: string; dir: "asc" | "desc" } | null;
+
+const NUMERIC = /int|numeric|decimal|double|float|real|serial/i;
+
+function filterCell(column: ResultColumn, value: string): { cell?: Cell; error?: string } {
+  const type = column.typeName;
+  if (/bool/i.test(type)) {
+    const v = value.trim().toLowerCase();
+    if (["true", "1", "t", "yes"].includes(v)) return { cell: { k: "bool", v: true } };
+    if (["false", "0", "f", "no"].includes(v)) return { cell: { k: "bool", v: false } };
+    return { error: `“${value}” is not a boolean.` };
+  }
+  if (/int/i.test(type)) {
+    if (!/^-?\d+$/.test(value.trim())) return { error: `“${value}” is not an integer.` };
+    return { cell: { k: "int", v: value.trim() } };
+  }
+  if (NUMERIC.test(type)) {
+    const n = Number(value);
+    if (!Number.isFinite(n) || value.trim() === "") {
+      return { error: `“${value}” is not a number.` };
+    }
+    return { cell: /decimal|numeric/i.test(type) ? { k: "dec", v: value.trim() } : { k: "float", v: n } };
+  }
+  if (/time|date/i.test(type)) return { cell: { k: "time", v: value } };
+  return { cell: { k: "text", v: value } };
+}
+
+export function DataTab({ tab }: { tab: TableDataDocTab }) {
+  const {
+    profiles,
+    pageSize,
+    setPageSize,
+    setTabDirty,
+    loadNamespace,
+  } = useApp();
+  const { notify } = useToast();
+  const profile = profiles.find((item) => item.id === tab.connectionId);
+  const readOnlyProfile = profile?.readOnly ?? false;
+  const isView = tab.objectKind === "view";
+
+  const [schema, setSchema] = useState<TableSchema | null>(null);
+  const [schemaError, setSchemaError] = useState<IpcError | null>(null);
+  const [schemaLoading, setSchemaLoading] = useState(true);
+  const [schemaNonce, setSchemaNonce] = useState(0);
+
+  const [page, setPage] = useState<TablePage | null>(null);
+  const [pageError, setPageError] = useState<IpcError | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [offset, setOffset] = useState(0);
+  const [sort, setSort] = useState<SortState>(null);
+  const [draftFilters, setDraftFilters] = useState<DraftFilter[]>([]);
+  const [appliedFilters, setAppliedFilters] = useState<RowFilter[]>([]);
+  const [filterOpen, setFilterOpen] = useState(false);
+  const [refreshNonce, setRefreshNonce] = useState(0);
+
+  const [edits, setEdits] = useState<Record<number, Record<string, Cell>>>({});
+  const [inserts, setInserts] = useState<InsertRow[]>([]);
+  const [deletes, setDeletes] = useState<Set<number>>(() => new Set());
+  const [selectedRow, setSelectedRow] = useState<string | null>(null);
+  const [editing, setEditing] = useState<{ rowKey: string; column: string } | null>(null);
+  const [cellMenu, setCellMenu] = useState<CellMenu | null>(null);
+  const [rowMenu, setRowMenu] = useState<RowMenu | null>(null);
+  const [viewer, setViewer] = useState<ViewerCell | null>(null);
+  const [applyConfirm, setApplyConfirm] = useState(false);
+  const [applying, setApplying] = useState(false);
+  const [stale, setStale] = useState(false);
+  const [pendingAction, setPendingAction] = useState<(() => void) | null>(null);
+  const [transfer, setTransfer] = useState<"import" | "export" | null>(null);
+
+  const requestToken = useRef(0);
+
+  useEffect(() => {
+    let alive = true;
+    setSchemaLoading(true);
+    getTableSchema(tab.connectionId, tab.database, tab.table)
+      .then((value) => {
+        if (!alive) return;
+        setSchema(value);
+        setSchemaError(null);
+      })
+      .catch((error) => {
+        if (!alive) return;
+        setSchemaError(toIpcError(error));
+      })
+      .finally(() => {
+        if (alive) setSchemaLoading(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [tab.connectionId, tab.database, tab.table, schemaNonce]);
+
+  const effectiveColumns = useMemo<ResultColumn[]>(() => {
+    if (page) return page.columns;
+    return (schema?.columns ?? []).map((column) => ({
+      name: column.name,
+      typeName: column.typeName,
+    }));
+  }, [page, schema]);
+
+  const pkColumns = useMemo(
+    () => (schema?.columns ?? []).filter((column) => column.primaryKey).map((column) => column.name),
+    [schema],
+  );
+  const canEdit =
+    !readOnlyProfile && !isView && !schemaError && !schemaLoading && pkColumns.length > 0;
+
+  const fetchPage = useCallback(async () => {
+    const token = ++requestToken.current;
+    setLoading(true);
+    setPageError(null);
+    try {
+      const next = await fetchRows(tab.connectionId, tab.database, tab.table, {
+        limit: pageSize,
+        offset,
+        orderBy: sort ? [sort] : [],
+        filters: appliedFilters,
+      });
+      if (token !== requestToken.current) return;
+      setPage(next);
+      setStale(false);
+    } catch (error) {
+      if (token !== requestToken.current) return;
+      setPageError(toIpcError(error));
+    } finally {
+      if (token === requestToken.current) setLoading(false);
+    }
+  }, [appliedFilters, offset, pageSize, sort, tab.connectionId, tab.database, tab.table]);
+
+  useEffect(() => {
+    setEditing(null);
+    void fetchPage();
+  }, [fetchPage, refreshNonce]);
+
+  const editsActive = Object.keys(edits).length > 0;
+  const hasStaged = editsActive || inserts.length > 0 || deletes.size > 0;
+
+  useEffect(() => {
+    setTabDirty(tab.id, hasStaged);
+  }, [hasStaged, setTabDirty, tab.id]);
+
+  const displayRows = useMemo<DisplayRow[]>(() => {
+    const rows: DisplayRow[] = [];
+    if (page) {
+      page.rows.forEach((row, index) => {
+        const rowEdits = edits[index];
+        const cells = row.map((cell, cellIndex) => {
+          const column = page.columns[cellIndex];
+          return (column && rowEdits?.[column.name]) ?? cell;
+        });
+        rows.push({
+          key: `e:${index}`,
+          kind: "existing",
+          index,
+          cells,
+          deleted: deletes.has(index),
+          dirty: Boolean(rowEdits && Object.keys(rowEdits).length > 0) || deletes.has(index),
+        });
+      });
+    }
+    inserts.forEach((insert) => {
+      rows.push({
+        key: `n:${insert.id}`,
+        kind: "insert",
+        index: -1,
+        cells: effectiveColumns.map((column) => insert.values[column.name] ?? { k: "null" }),
+        deleted: false,
+        dirty: true,
+      });
+    });
+    return rows;
+  }, [page, edits, deletes, inserts, effectiveColumns]);
+
+  const selected = displayRows.find((row) => row.key === selectedRow) ?? null;
+
+  const columnIndex = (name: string) => effectiveColumns.findIndex((column) => column.name === name);
+
+  const originalCell = (rowKey: string, column: string): Cell | undefined => {
+    if (rowKey.startsWith("n:")) {
+      const insert = inserts.find((item) => `n:${item.id}` === rowKey);
+      return insert?.values[column];
+    }
+    const index = Number(rowKey.slice(2));
+    const cellIndex = columnIndex(column);
+    return page?.rows[index]?.[cellIndex];
+  };
+
+  const currentCell = (rowKey: string, column: string): Cell => {
+    if (rowKey.startsWith("n:")) {
+      const insert = inserts.find((item) => `n:${item.id}` === rowKey);
+      return insert?.values[column] ?? { k: "null" };
+    }
+    const index = Number(rowKey.slice(2));
+    const cellIndex = columnIndex(column);
+    return edits[index]?.[column] ?? page?.rows[index]?.[cellIndex] ?? { k: "null" };
+  };
+
+  const guard = (action: () => void) => {
+    if (hasStaged) setPendingAction(() => action);
+    else action();
+  };
+
+  const clearStaging = () => {
+    setEdits({});
+    setInserts([]);
+    setDeletes(new Set());
+    setSelectedRow(null);
+    setEditing(null);
+    setStale(false);
+  };
+
+  const commitCell = (rowKey: string, column: string, cell: Cell) => {
+    if (rowKey.startsWith("n:")) {
+      const id = rowKey.slice(2);
+      setInserts((current) =>
+        current.map((insert) =>
+          insert.id === id ? { ...insert, values: { ...insert.values, [column]: cell } } : insert,
+        ),
+      );
+    } else {
+      const index = Number(rowKey.slice(2));
+      const original = originalCell(rowKey, column) ?? { k: "null" };
+      setEdits((current) => {
+        const next = { ...current };
+        const rowEdits = { ...(next[index] ?? {}) };
+        if (cell.k === original.k && JSON.stringify(cell) === JSON.stringify(original)) {
+          delete rowEdits[column];
+        } else {
+          rowEdits[column] = cell;
+        }
+        if (Object.keys(rowEdits).length === 0) delete next[index];
+        else next[index] = rowEdits;
+        return next;
+      });
+    }
+    setEditing(null);
+  };
+
+  const setCellValue = (rowKey: string, column: string, value: Cell) => {
+    if (!canEdit) return;
+    commitCell(rowKey, column, value);
+  };
+
+  const addRow = () => {
+    if (!canEdit) return;
+    const id = newId("row");
+    setInserts((current) => [...current, { id, values: {} }]);
+    setSelectedRow(`n:${id}`);
+    const first = effectiveColumns.find((column) => {
+      const info = schema?.columns.find((item) => item.name === column.name);
+      return !info?.autoIncrement;
+    });
+    if (first) setEditing({ rowKey: `n:${id}`, column: first.name });
+  };
+
+  const duplicateRow = (rowKey: string) => {
+    if (!canEdit) return;
+    const source =
+      rowKey.startsWith("n:")
+        ? inserts.find((item) => `n:${item.id}` === rowKey)?.values
+        : (() => {
+            const index = Number(rowKey.slice(2));
+            const values: Record<string, Cell> = {};
+            page?.rows[index]?.forEach((cell, cellIndex) => {
+              const column = page.columns[cellIndex];
+              if (column) values[column.name] = cell;
+            });
+            return values;
+          })();
+    if (!source) return;
+    const values: Record<string, Cell> = { ...source };
+    for (const column of schema?.columns ?? []) {
+      if (column.autoIncrement) delete values[column.name];
+    }
+    const id = newId("row");
+    setInserts((current) => [...current, { id, values }]);
+    setSelectedRow(`n:${id}`);
+  };
+
+  const toggleDelete = (rowKey: string) => {
+    if (!canEdit) return;
+    if (rowKey.startsWith("n:")) {
+      const id = rowKey.slice(2);
+      setInserts((current) => current.filter((insert) => insert.id !== id));
+      setSelectedRow(null);
+      return;
+    }
+    const index = Number(rowKey.slice(2));
+    const isDeleted = deletes.has(index);
+    setDeletes((current) => {
+      const next = new Set(current);
+      if (isDeleted) next.delete(index);
+      else next.add(index);
+      return next;
+    });
+    if (!isDeleted) {
+      // A row being deleted must not also be sent as an update.
+      setEdits((current) => {
+        if (!current[index]) return current;
+        const next = { ...current };
+        delete next[index];
+        return next;
+      });
+    }
+  };
+
+  const changeOffset = (next: number) => {
+    guard(() => {
+      clearStaging();
+      setOffset(Math.max(0, next));
+    });
+  };
+
+  const changePageSize = (size: number) => {
+    guard(() => {
+      clearStaging();
+      setPageSize(size);
+      setOffset(0);
+    });
+  };
+
+  const toggleSort = (column: string) => {
+    guard(() => {
+      clearStaging();
+      setOffset(0);
+      setSort((current) => {
+        if (!current || current.column !== column) return { column, dir: "asc" };
+        if (current.dir === "asc") return { column, dir: "desc" };
+        return null;
+      });
+    });
+  };
+
+  const applyFilters = () => {
+    const filters: RowFilter[] = [];
+    for (const draft of draftFilters) {
+      const op = FILTER_OPS.find((item) => item.value === draft.op);
+      if (!op) continue;
+      if (op.needsValue && draft.value.trim() === "") {
+        notify("Fill in or remove the empty filter value.", "error");
+        return;
+      }
+      const column = effectiveColumns.find((item) => item.name === draft.column);
+      if (!column) continue;
+      if (!op.needsValue) {
+        filters.push({ column: draft.column, op: draft.op });
+        continue;
+      }
+      if (draft.op === "like") {
+        filters.push({
+          column: draft.column,
+          op: draft.op,
+          value: { k: "text", v: draft.value },
+        });
+        continue;
+      }
+      const converted = filterCell(column, draft.value);
+      if (!converted.cell) {
+        notify(converted.error ?? "Invalid filter value.", "error");
+        return;
+      }
+      filters.push({ column: draft.column, op: draft.op, value: converted.cell });
+    }
+    guard(() => {
+      clearStaging();
+      setAppliedFilters(filters);
+      setOffset(0);
+    });
+  };
+
+  const clearFilters = () => {
+    guard(() => {
+      clearStaging();
+      setDraftFilters([]);
+      setAppliedFilters([]);
+      setOffset(0);
+    });
+  };
+
+  const keyForRow = (index: number): Record<string, Cell> | null => {
+    if (!page) return null;
+    const key: Record<string, Cell> = {};
+    for (const name of pkColumns) {
+      const cellIndex = page.columns.findIndex((column) => column.name === name);
+      const cell = cellIndex >= 0 ? page.rows[index]?.[cellIndex] : undefined;
+      if (!cell || cell.k === "null") return null;
+      key[name] = cell;
+    }
+    return key;
+  };
+
+  const stagedSummary = {
+    updates: Object.entries(edits).filter(([, values]) => Object.keys(values).length > 0).length,
+    inserts: inserts.length,
+    deletes: deletes.size,
+  };
+
+  const apply = async () => {
+    setApplyConfirm(false);
+    if (!page) return;
+    for (const index of Array.from(deletes)) {
+      if (!keyForRow(index)) {
+        notify("A deleted row has no primary key value.", "error");
+        return;
+      }
+    }
+    for (const rawIndex of Object.keys(edits)) {
+      if (!keyForRow(Number(rawIndex))) {
+        notify("An edited row has no primary key value.", "error");
+        return;
+      }
+    }
+    setApplying(true);
+    let applied = 0;
+    try {
+      for (const index of Array.from(deletes)) {
+        const key = keyForRow(index);
+        if (!key) throw new Error("A deleted row has no primary key value.");
+        await deleteRowCommand(tab.connectionId, tab.database, tab.table, key);
+        applied += 1;
+        setDeletes((current) => {
+          const next = new Set(current);
+          next.delete(index);
+          return next;
+        });
+      }
+      for (const [rawIndex, values] of Object.entries(edits)) {
+        const index = Number(rawIndex);
+        const key = keyForRow(index);
+        if (!key) throw new Error("An edited row has no primary key value.");
+        if (Object.keys(values).length === 0) continue;
+        await updateRow(tab.connectionId, tab.database, tab.table, values, key);
+        applied += 1;
+        setEdits((current) => {
+          const next = { ...current };
+          delete next[index];
+          return next;
+        });
+      }
+      for (const insert of inserts) {
+        await insertRow(tab.connectionId, tab.database, tab.table, insert.values);
+        applied += 1;
+        setInserts((current) => current.filter((item) => item.id !== insert.id));
+      }
+      notify(`Applied ${applied} change${applied === 1 ? "" : "s"}.`, "success");
+      clearStaging();
+      setRefreshNonce((nonce) => nonce + 1);
+      await loadNamespace(tab.connectionId, tab.database, true);
+    } catch (error) {
+      const ipcError = toIpcError(error);
+      setStale(true);
+      notify(
+        `Apply stopped after ${applied} change${applied === 1 ? "" : "s"}.`,
+        "error",
+        `${ipcError.code}: ${ipcError.message}`,
+      );
+    } finally {
+      setApplying(false);
+    }
+  };
+
+  const copy = async (text: string, label: string) => {
+    try {
+      await copyText(text);
+      notify(`${label} copied.`, "success");
+    } catch (error) {
+      notify("Copy failed.", "error", String(error));
+    }
+  };
+
+  const cellMenuItems: MenuItem[] = cellMenu
+    ? [
+        {
+          label: "View cell",
+          icon: <Eye size={13} />,
+          onSelect: () =>
+            setViewer({
+              cell: currentCell(cellMenu.rowKey, cellMenu.column),
+              column: cellMenu.column,
+              typeName: effectiveColumns.find((column) => column.name === cellMenu.column)?.typeName,
+            }),
+        },
+        {
+          label: "Edit cell",
+          icon: <Pencil size={13} />,
+          disabled: !canEdit,
+          onSelect: () => setEditing({ rowKey: cellMenu.rowKey, column: cellMenu.column }),
+        },
+        {
+          label: "Set NULL",
+          icon: <CircleExclamationPoint size={13} />,
+          disabled: !canEdit,
+          onSelect: () => setCellValue(cellMenu.rowKey, cellMenu.column, { k: "null" }),
+        },
+        {
+          label: "Set empty string",
+          disabled: !canEdit,
+          onSelect: () => setCellValue(cellMenu.rowKey, cellMenu.column, { k: "text", v: "" }),
+        },
+        { label: "", separator: true },
+        {
+          label: "Copy cell",
+          icon: <Copy size={13} />,
+          onSelect: () => {
+            const cell = currentCell(cellMenu.rowKey, cellMenu.column);
+            void copy(cell.k === "null" ? "NULL" : cellText(cell), "Cell");
+          },
+        },
+        {
+          label: "Copy row as CSV",
+          icon: <Table2 size={13} />,
+          onSelect: () => {
+            const row = displayRows.find((item) => item.key === cellMenu.rowKey);
+            if (row) void copy(rowToCsv(effectiveColumns, row.cells), "Row");
+          },
+        },
+        {
+          label: "Copy row as JSON",
+          icon: <FileBraces size={13} />,
+          onSelect: () => {
+            const row = displayRows.find((item) => item.key === cellMenu.rowKey);
+            if (row) void copy(rowToJson(effectiveColumns, row.cells), "Row");
+          },
+        },
+        { label: "", separator: true },
+        {
+          label: "Duplicate row",
+          disabled: !canEdit,
+          onSelect: () => duplicateRow(cellMenu.rowKey),
+        },
+        {
+          label: cellMenu.rowKey.startsWith("n:")
+            ? "Discard new row"
+            : deletes.has(Number(cellMenu.rowKey.slice(2)))
+              ? "Restore row"
+              : "Delete row",
+          icon: <Trash size={13} />,
+          danger: true,
+          disabled: !canEdit,
+          onSelect: () => toggleDelete(cellMenu.rowKey),
+        },
+      ]
+    : [];
+
+  const rowMenuItems: MenuItem[] = rowMenu
+    ? [
+        {
+          label: "Duplicate row",
+          icon: <Rows3 size={13} />,
+          disabled: !canEdit,
+          onSelect: () => duplicateRow(rowMenu.rowKey),
+        },
+        {
+          label: rowMenu.rowKey.startsWith("n:")
+            ? "Discard new row"
+            : deletes.has(Number(rowMenu.rowKey.slice(2)))
+              ? "Restore row"
+              : "Delete row",
+          icon: <Trash size={13} />,
+          danger: true,
+          disabled: !canEdit,
+          onSelect: () => toggleDelete(rowMenu.rowKey),
+        },
+        { label: "", separator: true },
+        {
+          label: "Copy row as CSV",
+          icon: <Table2 size={13} />,
+          onSelect: () => {
+            const row = displayRows.find((item) => item.key === rowMenu.rowKey);
+            if (row) void copy(rowToCsv(effectiveColumns, row.cells), "Row");
+          },
+        },
+        {
+          label: "Copy row as JSON",
+          icon: <FileBraces size={13} />,
+          onSelect: () => {
+            const row = displayRows.find((item) => item.key === rowMenu.rowKey);
+            if (row) void copy(rowToJson(effectiveColumns, row.cells), "Row");
+          },
+        },
+      ]
+    : [];
+
+  const pageStart = (page?.rows.length ?? 0) === 0 ? 0 : offset + 1;
+  const pageEnd = offset + (page?.rows.length ?? 0);
+  const total = page?.total ?? null;
+  const canNext =
+    total !== null ? offset + pageSize < total : (page?.rows.length ?? 0) === pageSize;
+
+  return (
+    <div className="doc data-doc">
+      <div className="doc-toolbar">
+        <span className="doc-context">
+          <span className="doc-context-name">{profile?.name ?? "Missing connection"}</span>
+          <span className="doc-context-sep">/</span>
+          <span className="mono">{tab.database}</span>
+          <span className="doc-context-sep">/</span>
+          <span className="tree-name">{tab.table}</span>
+          {isView ? <span className="mini-badge">VIEW</span> : null}
+          {readOnlyProfile ? <span className="mini-badge">RO</span> : null}
+        </span>
+        <span className="spacer" />
+        <button
+          type="button"
+          className="btn btn-sm"
+          onClick={() => guard(() => setTransfer("import"))}
+          disabled={readOnlyProfile || isView}
+          title="Import data into this table"
+        >
+          <Upload size={13} />
+          Import
+        </button>
+        <button
+          type="button"
+          className="btn btn-sm"
+          onClick={() => setTransfer("export")}
+          title="Export this table"
+        >
+          <Download size={13} />
+          Export
+        </button>
+        <span className="toolbar-divider" />
+        <button
+          type="button"
+          className="btn btn-sm"
+          onClick={() => guard(() => setRefreshNonce((nonce) => nonce + 1))}
+          disabled={loading}
+          title="Reload the current page"
+        >
+          <RefreshCw size={13} className={clsx(loading && "spin")} />
+          Refresh
+        </button>
+        <span className="toolbar-divider" />
+        <button
+          type="button"
+          className={clsx("btn btn-sm", filterOpen && "btn-active")}
+          onClick={() => setFilterOpen((current) => !current)}
+          aria-pressed={filterOpen}
+        >
+          <Filter size={13} />
+          Filter
+          {appliedFilters.length > 0 ? (
+            <span className="count-pill">{appliedFilters.length}</span>
+          ) : null}
+        </button>
+      </div>
+
+      {isView ? (
+        <div className="banner banner-info" role="note">
+          <Eye size={14} aria-hidden="true" />
+          <span>Views are read-only here. Editing an existing table is done in its designer.</span>
+        </div>
+      ) : readOnlyProfile ? (
+        <div className="banner banner-warn" role="note">
+          <CircleExclamationPoint size={14} aria-hidden="true" />
+          <span>
+            This connection is marked read-only. Writes are refused in Rust; the grid cannot stage
+            changes.
+          </span>
+        </div>
+      ) : schemaError ? (
+        <div className="banner banner-error" role="alert">
+          <CircleExclamationPoint size={14} aria-hidden="true" />
+          <span>
+            Could not read the table schema, so editing is disabled until it loads.
+          </span>
+          <button
+            type="button"
+            className="link-button"
+            onClick={() => setSchemaNonce((nonce) => nonce + 1)}
+          >
+            Retry
+          </button>
+        </div>
+      ) : !schemaLoading && pkColumns.length === 0 ? (
+        <div className="banner banner-warn" role="note">
+          <KeyRound size={14} aria-hidden="true" />
+          <span>
+            <strong>No primary key.</strong> Editing is disabled because a row cannot be addressed
+            safely. Add a primary key in the table designer, then reopen this tab.
+          </span>
+        </div>
+      ) : null}
+
+      {filterOpen ? (
+        <FilterBuilder
+          columns={effectiveColumns}
+          filters={draftFilters}
+          appliedCount={appliedFilters.length}
+          disabled={loading}
+          onChange={setDraftFilters}
+          onApply={applyFilters}
+          onClear={clearFilters}
+          onClose={() => setFilterOpen(false)}
+        />
+      ) : null}
+
+      {stale ? (
+        <div className="banner banner-warn" role="status">
+          <CircleExclamationPoint size={14} aria-hidden="true" />
+          <span>
+            Some changes were applied before the error. Refresh this page to see the live table;
+            remaining staged changes are still listed.
+          </span>
+        </div>
+      ) : null}
+
+      <div className="doc-toolbar doc-toolbar-secondary">
+        <button
+          type="button"
+          className="btn btn-sm"
+          onClick={addRow}
+          disabled={!canEdit || !page}
+          title={canEdit ? "Stage a new row" : "Editing is disabled"}
+        >
+          <Plus size={13} /> Add row
+        </button>
+        <button
+          type="button"
+          className="btn btn-sm"
+          onClick={() => selected && duplicateRow(selected.key)}
+          disabled={!canEdit || !selected || selected.deleted}
+        >
+          <Rows3 size={13} /> Duplicate
+        </button>
+        <button
+          type="button"
+          className="btn btn-sm"
+          onClick={() => selected && toggleDelete(selected.key)}
+          disabled={!canEdit || !selected}
+        >
+          <Trash size={13} />{" "}
+          {selected?.deleted ? "Restore row" : selected?.kind === "insert" ? "Discard row" : "Delete row"}
+        </button>
+        <span className="spacer" />
+        {hasStaged ? (
+          <span className="staged-summary" role="status">
+            {stagedSummary.updates} update{stagedSummary.updates === 1 ? "" : "s"} ·{" "}
+            {stagedSummary.inserts} new · {stagedSummary.deletes} deleted
+          </span>
+        ) : null}
+        <button
+          type="button"
+          className="btn btn-sm"
+          onClick={() => guard(clearStaging)}
+          disabled={!hasStaged || applying}
+        >
+          <X size={13} /> Discard
+        </button>
+        <button
+          type="button"
+          className="btn btn-sm btn-primary"
+          onClick={() => setApplyConfirm(true)}
+          disabled={!canEdit || !hasStaged || applying}
+        >
+          {applying ? <LoaderCircle size={13} className="spin" /> : <Save size={13} />}
+          Apply changes
+        </button>
+      </div>
+
+      <div className="grid-wrap">
+        {loading && !page ? (
+          <div className="grid-skeleton" role="status" aria-label="Loading table data">
+            {[0, 1, 2, 3, 4, 5].map((index) => (
+              <div key={index} className="grid-skeleton-row" />
+            ))}
+          </div>
+        ) : pageError ? (
+          <ErrorState error={pageError} onRetry={() => void fetchPage()} />
+        ) : (
+          <div className="grid-scroll">
+            <table className="data-grid editable-grid" aria-label={`${tab.table} rows`}>
+              <thead>
+                <tr>
+                  <th className="rownum-col" scope="col">
+                    #
+                  </th>
+                  {effectiveColumns.map((column) => {
+                    const info = schema?.columns.find((item) => item.name === column.name);
+                    const sorted = sort?.column === column.name;
+                    return (
+                      <th
+                        key={column.name}
+                        scope="col"
+                        title={`${column.name} · ${column.typeName}`}
+                        aria-sort={sorted ? (sort?.dir === "asc" ? "ascending" : "descending") : "none"}
+                      >
+                        <button
+                          type="button"
+                          className="th-button"
+                          onClick={() => toggleSort(column.name)}
+                        >
+                          {info?.primaryKey ? (
+                            <KeyRound
+                              size={11}
+                              className="pk-icon"
+                              aria-label="Primary key"
+                            />
+                          ) : null}
+                          <span className="th-name">{column.name}</span>
+                          {sorted ? (
+                            sort?.dir === "asc" ? (
+                              <ArrowUp size={11} />
+                            ) : (
+                              <ArrowDown size={11} />
+                            )
+                          ) : null}
+                        </button>
+                        <span className="th-type">{column.typeName}</span>
+                      </th>
+                    );
+                  })}
+                </tr>
+              </thead>
+              <tbody>
+                {displayRows.map((row) => (
+                  <tr
+                    key={row.key}
+                    className={clsx(
+                      row.deleted && "row-deleted",
+                      row.kind === "insert" && "row-insert",
+                      row.dirty && !row.deleted && "row-dirty",
+                      selectedRow === row.key && "row-selected",
+                    )}
+                    onClick={() => setSelectedRow(row.key)}
+                    onContextMenu={(event) => {
+                      event.preventDefault();
+                      setSelectedRow(row.key);
+                      setRowMenu({ x: event.clientX, y: event.clientY, rowKey: row.key });
+                    }}
+                  >
+                    <td className="rownum-col">
+                      {row.kind === "insert" ? (
+                        <span className="new-row-marker">NEW</span>
+                      ) : (
+                        offset + row.index + 1
+                      )}
+                    </td>
+                    {effectiveColumns.map((column, cellIndex) => {
+                      const cell = row.cells[cellIndex] ?? { k: "null" };
+                      const isEditing =
+                        editing?.rowKey === row.key && editing.column === column.name;
+                      if (isEditing) {
+                        return (
+                          <td key={column.name} className="cell-editing">
+                            <CellEditor
+                              initial={cellEditText(cell)}
+                              onCancel={() => setEditing(null)}
+                              onCommit={(value) => {
+                                const converted = coerceCell(value, cell);
+                                if (!converted.cell) {
+                                  notify(converted.error ?? "Invalid value.", "error");
+                                  setEditing(null);
+                                  return;
+                                }
+                                commitCell(row.key, column.name, converted.cell);
+                              }}
+                            />
+                          </td>
+                        );
+                      }
+                      return (
+                        <td
+                          key={column.name}
+                          className={clsx(
+                            "data-cell",
+                            cellClassName(cell),
+                            (row.dirty || row.kind === "insert") && "cell-staged",
+                          )}
+                          title={cell.k === "null" ? "NULL" : cellText(cell)}
+                          onDoubleClick={() => {
+                            const view =
+                              !canEdit ||
+                              cell.k === "json" ||
+                              cell.k === "bytes" ||
+                              (cell.k === "text" && cell.v.length > 180);
+                            if (view) {
+                              setViewer({
+                                cell,
+                                column: column.name,
+                                typeName: column.typeName,
+                              });
+                              return;
+                            }
+                            setEditing({ rowKey: row.key, column: column.name });
+                          }}
+                          onContextMenu={(event) => {
+                            event.preventDefault();
+                            setSelectedRow(row.key);
+                            setCellMenu({
+                              x: event.clientX,
+                              y: event.clientY,
+                              rowKey: row.key,
+                              column: column.name,
+                            });
+                          }}
+                        >
+                          {cell.k === "null" ? (
+                            <span className="null-cell" aria-label="NULL">
+                              NULL
+                            </span>
+                          ) : cell.k === "bytes" ? (
+                            <span className="mono">[base64 · {cell.v.length} chars]</span>
+                          ) : (
+                            cellText(cell)
+                          )}
+                        </td>
+                      );
+                    })}
+                  </tr>
+                ))}
+                {displayRows.length === 0 ? (
+                  <tr>
+                    <td colSpan={effectiveColumns.length + 1} className="grid-empty-cell">
+                      <EmptyState
+                        compact
+                        icon={<Table2 size={22} />}
+                        title={appliedFilters.length > 0 ? "No matching rows" : "Table is empty"}
+                        message={
+                          appliedFilters.length > 0
+                            ? "Adjust or clear the filters."
+                            : canEdit
+                              ? "Use Add row to stage the first row."
+                              : "There is nothing to show on this page."
+                        }
+                      />
+                    </td>
+                  </tr>
+                ) : null}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      <div className="grid-footer">
+        <span className="grid-footer-text">
+          {page && page.rows.length > 0
+            ? `${pageStart.toLocaleString()}–${pageEnd.toLocaleString()}`
+            : "0"}{" "}
+          {total !== null ? `of ${total.toLocaleString()}` : "(total skipped)"}
+          {page ? ` · ${formatDuration(page.durationMs)}` : ""}
+          {appliedFilters.length > 0 ? ` · ${appliedFilters.length} filter${appliedFilters.length === 1 ? "" : "s"}` : ""}
+          {sort ? ` · sorted by ${sort.column} ${sort.dir}` : ""}
+        </span>
+        <span className="spacer" />
+        <label className="page-size">
+          Rows
+          <select
+            className="input input-sm"
+            value={pageSize}
+            onChange={(event) => changePageSize(Number(event.target.value))}
+          >
+            {[50, 100, 200, 500].map((size) => (
+              <option key={size} value={size}>
+                {size}
+              </option>
+            ))}
+          </select>
+        </label>
+        <button
+          type="button"
+          className="btn btn-sm"
+          onClick={() => changeOffset(offset - pageSize)}
+          disabled={offset === 0 || loading}
+        >
+          Previous
+        </button>
+        <span className="page-label">
+          {Math.floor(offset / pageSize) + 1}
+          {total !== null ? ` / ${Math.max(1, Math.ceil(total / pageSize))}` : ""}
+        </span>
+        <button
+          type="button"
+          className="btn btn-sm"
+          onClick={() => changeOffset(offset + pageSize)}
+          disabled={!canNext || loading}
+        >
+          Next
+        </button>
+        {page && page.rows.length > 0 ? (
+          <>
+            <span className="toolbar-divider" />
+            <button
+              type="button"
+              className="icon-button icon-button-xs"
+              aria-label="Copy page as CSV"
+              onClick={() => void copy(rowsToCsv(page.columns, page.rows), "Page as CSV")}
+            >
+              <Copy size={12} />
+            </button>
+            <button
+              type="button"
+              className="icon-button icon-button-xs"
+              aria-label="Copy page as JSON"
+              onClick={() => void copy(rowsToJson(page.columns, page.rows), "Page as JSON")}
+            >
+              <FileBraces size={12} />
+            </button>
+          </>
+        ) : null}
+      </div>
+
+      {cellMenu ? (
+        <ContextMenu
+          x={cellMenu.x}
+          y={cellMenu.y}
+          items={cellMenuItems}
+          onClose={() => setCellMenu(null)}
+          label={`Cell ${cellMenu.column} actions`}
+        />
+      ) : null}
+
+      {rowMenu ? (
+        <ContextMenu
+          x={rowMenu.x}
+          y={rowMenu.y}
+          items={rowMenuItems}
+          onClose={() => setRowMenu(null)}
+          label="Row actions"
+        />
+      ) : null}
+
+      {viewer ? <CellViewer value={viewer} onClose={() => setViewer(null)} /> : null}
+
+      {applyConfirm ? (
+        <ConfirmDialog
+          title="Apply staged changes?"
+          confirmLabel="Apply changes"
+          busy={applying}
+          message={
+            <>
+              This sends {stagedSummary.updates} update
+              {stagedSummary.updates === 1 ? "" : "s"}, {stagedSummary.inserts} insert
+              {stagedSummary.inserts === 1 ? "" : "s"} and {stagedSummary.deletes} delete
+              {stagedSummary.deletes === 1 ? "" : "s"} to{" "}
+              <strong className="mono">
+                {tab.database}.{tab.table}
+              </strong>
+              . Updates and deletes are keyed by the primary key.
+            </>
+          }
+          details={
+            <span className="confirm-mono">
+              Every statement is parameterized by Rust. If one fails, the ones before it stay
+              applied and the rest remain staged.
+            </span>
+          }
+          onConfirm={() => void apply()}
+          onClose={() => setApplyConfirm(false)}
+        />
+      ) : null}
+
+      {pendingAction ? (
+        <ConfirmDialog
+          title="Discard staged changes?"
+          tone="danger"
+          confirmLabel="Discard and continue"
+          message="This page has edits, new rows or deletes that have not been sent. Continuing discards them."
+          onConfirm={() => {
+            const action = pendingAction;
+            setPendingAction(null);
+            clearStaging();
+            action();
+          }}
+          onClose={() => setPendingAction(null)}
+        />
+      ) : null}
+
+      {transfer === "export" ? (
+        <ExportDialog
+          connectionId={tab.connectionId}
+          database={tab.database}
+          table={tab.table}
+          onClose={() => setTransfer(null)}
+        />
+      ) : null}
+
+      {transfer === "import" ? (
+        <ImportDialog
+          connectionId={tab.connectionId}
+          database={tab.database}
+          table={tab.table}
+          onClose={() => {
+            setTransfer(null);
+            if (!hasStaged) setRefreshNonce((nonce) => nonce + 1);
+          }}
+        />
+      ) : null}
+    </div>
+  );
+}
+
+function CellEditor({
+  initial,
+  onCommit,
+  onCancel,
+}: {
+  initial: string;
+  onCommit: (value: string) => void;
+  onCancel: () => void;
+}) {
+  const [value, setValue] = useState(initial);
+  const done = useRef(false);
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    inputRef.current?.focus();
+    inputRef.current?.select();
+  }, []);
+
+  const finish = (commit: boolean) => {
+    if (done.current) return;
+    done.current = true;
+    if (commit) onCommit(value);
+    else onCancel();
+  };
+
+  return (
+    <input
+      ref={inputRef}
+      className="cell-input mono"
+      value={value}
+      onChange={(event) => setValue(event.target.value)}
+      onKeyDown={(event) => {
+        if (event.key === "Enter") {
+          event.preventDefault();
+          finish(true);
+        } else if (event.key === "Escape") {
+          event.preventDefault();
+          event.stopPropagation();
+          finish(false);
+        } else if (event.key === "Tab") {
+          event.preventDefault();
+          finish(true);
+        }
+      }}
+      onBlur={() => finish(true)}
+      aria-label="Edit cell value"
+      spellCheck={false}
+    />
+  );
+}
+

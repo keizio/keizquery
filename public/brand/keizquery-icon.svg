@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" role="img" aria-label="keizquery">
+  <title>keizquery</title>
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#151a21"/>
+      <stop offset="1" stop-color="#0b0e12"/>
+    </linearGradient>
+    <linearGradient id="amber" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f2b45a"/>
+      <stop offset="1" stop-color="#d9912c"/>
+    </linearGradient>
+    <clipPath id="stem">
+      <path d="M292 300 A86 36 0 0 1 464 300 L464 724 A86 36 0 0 1 292 724 Z"/>
+    </clipPath>
+  </defs>
+
+  <rect x="64" y="64" width="896" height="896" rx="204" fill="url(#tile)"/>
+  <rect x="70" y="70" width="884" height="884" rx="198" fill="none" stroke="#2d3540" stroke-width="8"/>
+
+  <!-- database stem: three stacked disks -->
+  <path d="M292 300 A86 36 0 0 1 464 300 L464 724 A86 36 0 0 1 292 724 Z" fill="url(#amber)"/>
+  <ellipse cx="378" cy="300" rx="86" ry="36" fill="#f6bf6d"/>
+  <g clip-path="url(#stem)" fill="none" stroke="#0f1318" stroke-width="20">
+    <path d="M292 430 A86 36 0 0 0 464 430"/>
+    <path d="M292 566 A86 36 0 0 0 464 566"/>
+  </g>
+
+  <!-- query arms -->
+  <rect x="424" y="452" width="408" height="120" rx="60" fill="#e9edf3" transform="rotate(-45 424 512)"/>
+  <rect x="424" y="452" width="408" height="120" rx="60" fill="#e9edf3" transform="rotate(45 424 512)"/>
+
+  <!-- caret at the lower arm tip: a query prompt, kept large enough for 16 px -->
+  <rect x="664" y="724" width="104" height="104" rx="26" fill="#e8a33d"/>
+  <path d="M700 754 L730 776 L700 798" fill="none" stroke="#0f1318" stroke-width="15" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

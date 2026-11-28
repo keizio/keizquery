@@ -1,0 +1,23 @@
+{
+  "name": "keizquery",
+  "short_name": "keizquery",
+  "description": "MySQL, MariaDB, PostgreSQL and MongoDB desktop client",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0f1216",
+  "theme_color": "#0f1216",
+  "icons": [
+    {
+      "src": "/brand/keizquery-icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/brand/keizquery-icon-512-square.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}
