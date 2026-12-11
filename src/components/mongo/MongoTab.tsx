@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Braces,
   CircleExclamationPoint,
+  Columns3,
   Copy,
   FileBraces,
   KeyRound,
@@ -9,7 +10,9 @@ import {
   Pencil,
   Plus,
   RefreshCw,
+  Rows3,
   Search,
+  Table2,
   Trash,
   X,
 } from "lucide-react";
@@ -23,12 +26,33 @@ import {
   mongoInsert,
   mongoListIndexes,
   mongoUpdate,
+  mongoCopy,
   toIpcError,
   type IpcError,
   type MongoIndex,
   type MongoWriteRequest,
 } from "../../lib/ipc";
 import { copyText } from "../../lib/clipboard";
+import {
+  describeSelection,
+  describesFullRows,
+  extendSelection,
+  isSingleCell,
+  isSingleRow,
+  selectAll,
+  selectCell,
+  selectColumn,
+  selectRow,
+  selectionBounds,
+  selectionContains,
+  type GridSelection,
+} from "../../lib/grid-selection";
+import {
+  mongoCsv,
+  mongoJson,
+  mongoTsv,
+  selectedMongoRecords,
+} from "../../lib/mongo-copy";
 import { formatDuration, truncate } from "../../lib/format";
 import { useApp, type MongoDocTab } from "../../state/app";
 import { useToast } from "../ui/Toast";
@@ -68,6 +92,14 @@ function displayValue(value: unknown): string {
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+interface DocMenu {
+  x: number;
+  y: number;
+  rowIndex: number;
+  columnIndex: number;
+  target: "cell" | "row" | "column" | "all";
 }
 
 export function MongoTab({ tab }: { tab: MongoDocTab }) {
@@ -112,7 +144,10 @@ export function MongoTab({ tab }: { tab: MongoDocTab }) {
   const [dropOpen, setDropOpen] = useState(false);
   const [dropping, setDropping] = useState(false);
   const [viewer, setViewer] = useState<{ title: string; text: string } | null>(null);
-  const [rowMenu, setRowMenu] = useState<{ x: number; y: number; doc: unknown } | null>(null);
+  const [selection, setSelection] = useState<GridSelection | null>(null);
+  const [menu, setMenu] = useState<DocMenu | null>(null);
+  const gridRef = useRef<HTMLDivElement>(null);
+  const dragging = useRef(false);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -184,6 +219,144 @@ export function MongoTab({ tab }: { tab: MongoDocTab }) {
     }
     return keys;
   }, [docs]);
+
+  const selectionBox = selection ? selectionBounds(selection) : null;
+  const selectionDocs = selectionBox ? docs.slice(selectionBox.top, selectionBox.bottom + 1) : [];
+  const menuDoc = menu ? docs[menu.rowIndex] : undefined;
+  const menuSingleCell = selectionBox ? isSingleCell(selectionBox) : false;
+  const menuSingleRow = selectionBox ? isSingleRow(selectionBox) : false;
+  const menuFullRow =
+    menuSingleRow &&
+    selectionBox !== null &&
+    describesFullRows(selectionBox, columns.length);
+  useEffect(() => {
+    const stop = () => {
+      dragging.current = false;
+    };
+    window.addEventListener("mouseup", stop);
+    return () => window.removeEventListener("mouseup", stop);
+  }, []);
+
+  useEffect(() => {
+    setSelection(null);
+  }, [applied, limit, nonce, skip]);
+
+  const selectAllCells = () => {
+    if (docs.length === 0 || columns.length === 0) return;
+    setSelection(selectAll(docs.length, columns.length));
+    gridRef.current?.focus();
+  };
+
+  const selectAllRows = () => {
+    if (!selectionBox || docs.length === 0) return;
+    setSelection({
+      anchorRow: 0,
+      anchorCol: selectionBox.left,
+      focusRow: docs.length - 1,
+      focusCol: selectionBox.right,
+    });
+    gridRef.current?.focus();
+  };
+
+  const selectWholeRow = (event: React.MouseEvent, rowIndex: number) => {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    gridRef.current?.focus();
+    setMenu(null);
+    setSelection((current) =>
+      event.shiftKey && current
+        ? extendSelection(current, rowIndex, current.focusCol)
+        : selectRow(rowIndex, columns.length),
+    );
+  };
+
+  const selectWholeColumn = (column: number) => {
+    if (docs.length === 0) return;
+    setSelection(selectColumn(column, docs.length));
+    gridRef.current?.focus();
+  };
+
+  const startCellSelection = (
+    event: React.MouseEvent,
+    rowIndex: number,
+    column: number,
+  ) => {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    gridRef.current?.focus();
+    setMenu(null);
+    if (event.shiftKey && selection) {
+      setSelection(extendSelection(selection, rowIndex, column));
+      dragging.current = false;
+    } else {
+      setSelection(selectCell(rowIndex, column));
+      dragging.current = true;
+    }
+  };
+
+  const enterCell = (rowIndex: number, column: number) => {
+    if (!dragging.current) return;
+    setSelection((current) =>
+      current ? extendSelection(current, rowIndex, column) : selectCell(rowIndex, column),
+    );
+  };
+
+  const openCellMenu = (event: React.MouseEvent, rowIndex: number, column: number) => {
+    event.preventDefault();
+    if (!selectionContains(selection, rowIndex, column)) {
+      setSelection(selectCell(rowIndex, column));
+    }
+    setMenu({
+      x: event.clientX,
+      y: event.clientY,
+      rowIndex,
+      columnIndex: column,
+      target: "cell",
+    });
+  };
+
+  const openRowMenu = (event: React.MouseEvent, rowIndex: number) => {
+    event.preventDefault();
+    const inside =
+      selectionBox !== null &&
+      rowIndex >= selectionBox.top &&
+      rowIndex <= selectionBox.bottom &&
+      describesFullRows(selectionBox, columns.length);
+    if (!inside) setSelection(selectRow(rowIndex, columns.length));
+    setMenu({
+      x: event.clientX,
+      y: event.clientY,
+      rowIndex,
+      columnIndex: -1,
+      target: "row",
+    });
+  };
+
+  const openColumnMenu = (event: React.MouseEvent, column: number) => {
+    event.preventDefault();
+    const inside =
+      selectionBox !== null && column >= selectionBox.left && column <= selectionBox.right;
+    if (!inside) selectWholeColumn(column);
+    setMenu({
+      x: event.clientX,
+      y: event.clientY,
+      rowIndex: 0,
+      columnIndex: column,
+      target: "column",
+    });
+  };
+
+  const openAllMenu = (event: React.MouseEvent) => {
+    event.preventDefault();
+    selectAllCells();
+    setMenu({
+      x: event.clientX,
+      y: event.clientY,
+      rowIndex: 0,
+      columnIndex: 0,
+      target: "all",
+    });
+  };
 
   const openInsert = () => {
     setEditor({
@@ -347,35 +520,182 @@ export function MongoTab({ tab }: { tab: MongoDocTab }) {
     }
   };
 
-  const rowMenuItems: MenuItem[] = rowMenu
+  const copyMongoScript = async (mode: "insert" | "update") => {
+    if (!selectionBox) {
+      notify("Select cells first.", "error");
+      return;
+    }
+    const payload =
+      mode === "update"
+        ? docs.slice(selectionBox.top, selectionBox.bottom + 1)
+        : selectedMongoRecords(columns, docs, selectionBox);
+    if (payload.length === 0) {
+      notify("Nothing to copy for this selection.", "error");
+      return;
+    }
+    try {
+      const result = await mongoCopy({
+        connectionId: tab.connectionId,
+        database: tab.database,
+        collection: tab.collection,
+        mode,
+        docs: payload,
+      });
+      await copy(
+        result.text,
+        mode === "insert" ? "insert script" : "update script",
+      );
+    } catch (error) {
+      const ipcError = toIpcError(error);
+      notify("Copy failed.", "error", `${ipcError.code}: ${ipcError.message}`);
+    }
+  };
+
+  const copySelection = async (
+    kind: "tsv" | "csv" | "json" | "insert" | "update",
+  ) => {
+    if (!selectionBox) {
+      notify("Select cells first.", "error");
+      return;
+    }
+    if (kind === "insert" || kind === "update") {
+      await copyMongoScript(kind);
+      return;
+    }
+    const labels = {
+      tsv: "Cells",
+      csv: "Selection as CSV",
+      json: "Selection as JSON",
+    } as const;
+    let text = "";
+    switch (kind) {
+      case "tsv":
+        text = mongoTsv(columns, docs, selectionBox);
+        break;
+      case "csv":
+        text = mongoCsv(columns, docs, selectionBox);
+        break;
+      case "json":
+        text = mongoJson(columns, docs, selectionBox);
+        break;
+    }
+    if (!text) {
+      notify("Nothing to copy for this selection.", "error");
+      return;
+    }
+    await copy(text, labels[kind]);
+  };
+
+  const onGridKeyDown = (event: React.KeyboardEvent) => {
+    const target = event.target as HTMLElement;
+    if (target.closest("input, textarea, select")) return;
+    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "a") {
+      event.preventDefault();
+      selectAllCells();
+      return;
+    }
+    if (event.key === "Escape") {
+      setSelection(null);
+      setMenu(null);
+      return;
+    }
+    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "c" && selectionBox) {
+      event.preventDefault();
+      void copySelection("tsv");
+    }
+  };
+
+  const rowActions = menuDoc !== undefined && (menuSingleCell || menuFullRow);
+  const menuItems: MenuItem[] = menu
     ? [
+        ...(rowActions && menuDoc !== undefined
+          ? ([
+              {
+                label: "View document",
+                icon: <Braces size={13} />,
+                onSelect: () =>
+                  setViewer({ title: idText(menuDoc), text: JSON.stringify(menuDoc, null, 2) }),
+              },
+              {
+                label: "Edit document",
+                icon: <Pencil size={13} />,
+                disabled: readOnly,
+                onSelect: () => openEdit(menuDoc),
+              },
+              {
+                label: "Copy document JSON",
+                icon: <Copy size={13} />,
+                onSelect: () => void copy(JSON.stringify(menuDoc, null, 2), "Document"),
+              },
+              { label: "", separator: true },
+            ] as MenuItem[])
+          : []),
         {
-          label: "View document",
-          icon: <Braces size={13} />,
-          onSelect: () => {
-            if (!isObject(rowMenu.doc)) return;
-            setViewer({ title: idText(rowMenu.doc), text: JSON.stringify(rowMenu.doc, null, 2) });
-          },
-        },
-        {
-          label: "Edit document",
-          icon: <Pencil size={13} />,
-          disabled: readOnly,
-          onSelect: () => openEdit(rowMenu.doc),
-        },
-        {
-          label: "Copy document JSON",
+          label: menuSingleCell ? "Copy cell" : "Copy cells (tab-separated)",
           icon: <Copy size={13} />,
-          onSelect: () => void copy(JSON.stringify(rowMenu.doc, null, 2), "Document"),
+          disabled: !selectionBox,
+          onSelect: () => void copySelection("tsv"),
+        },
+        {
+          label: "Copy as CSV",
+          icon: <Table2 size={13} />,
+          disabled: !selectionBox,
+          onSelect: () => void copySelection("csv"),
+        },
+        {
+          label: "Copy as JSON",
+          icon: <FileBraces size={13} />,
+          disabled: !selectionBox,
+          onSelect: () => void copySelection("json"),
+        },
+        {
+          label: "Copy as INSERT",
+          icon: <Plus size={13} />,
+          disabled: selectionDocs.length === 0,
+          onSelect: () => void copySelection("insert"),
+        },
+        {
+          label: "Copy as UPDATE",
+          icon: <Pencil size={13} />,
+          disabled: selectionDocs.length === 0,
+          onSelect: () => void copySelection("update"),
         },
         { label: "", separator: true },
         {
-          label: "Delete document",
-          icon: <Trash size={13} />,
-          danger: true,
-          disabled: readOnly,
-          onSelect: () => setDeleteDoc({ id: idText(rowMenu.doc), doc: rowMenu.doc }),
+          label: "Select all rows",
+          icon: <Rows3 size={13} />,
+          disabled: !selectionBox || docs.length === 0,
+          onSelect: selectAllRows,
         },
+        {
+          label: "Select column",
+          icon: <Columns3 size={13} />,
+          disabled: !menu || menu.columnIndex < 0 || docs.length === 0,
+          onSelect: () => selectWholeColumn(menu.columnIndex),
+        },
+        {
+          label: "Select all cells",
+          icon: <Table2 size={13} />,
+          disabled: docs.length === 0 || columns.length === 0,
+          onSelect: selectAllCells,
+        },
+        {
+          label: "Clear selection",
+          disabled: !selection,
+          onSelect: () => setSelection(null),
+        },
+        ...(rowActions && menuDoc !== undefined
+          ? ([
+              { label: "", separator: true },
+              {
+                label: "Delete document",
+                icon: <Trash size={13} />,
+                danger: true,
+                disabled: readOnly,
+                onSelect: () => setDeleteDoc({ id: idText(menuDoc), doc: menuDoc }),
+              },
+            ] as MenuItem[])
+          : []),
       ]
     : [];
 
@@ -537,32 +857,60 @@ export function MongoTab({ tab }: { tab: MongoDocTab }) {
               }
             />
           ) : (
-            <div className="grid-scroll">
+            <div
+              className="grid-scroll grid-selectable"
+              ref={gridRef}
+              tabIndex={0}
+              onKeyDown={onGridKeyDown}
+            >
               <table className="data-grid mongo-grid" aria-label={`${tab.collection} documents`}>
                 <thead>
                   <tr>
-                    <th className="rownum-col">#</th>
-                    {columns.map((column) => (
-                      <th key={column} scope="col">
-                        <span className="th-name">{column}</span>
-                      </th>
-                    ))}
+                    <th
+                      className="rownum-col grid-select-all"
+                      title="Select all cells (⌘A)"
+                      onClick={selectAllCells}
+                      onContextMenu={openAllMenu}
+                    >
+                      #
+                    </th>
+                    {columns.map((column, headerIndex) => {
+                      const columnSelected =
+                        selectionBox !== null &&
+                        headerIndex >= selectionBox.left &&
+                        headerIndex <= selectionBox.right;
+                      return (
+                        <th
+                          key={column}
+                          scope="col"
+                          className={clsx(columnSelected && "th-selected")}
+                          onContextMenu={(event) => openColumnMenu(event, headerIndex)}
+                        >
+                          <span className="th-name">{column}</span>
+                        </th>
+                      );
+                    })}
                     <th className="mongo-actions-col" aria-label="Actions" />
                   </tr>
                 </thead>
                 <tbody>
                   {docs.map((doc, index) => {
                     const record = isObject(doc) ? doc : {};
+                    const rowSelected =
+                      selectionBox !== null &&
+                      index >= selectionBox.top &&
+                      index <= selectionBox.bottom &&
+                      describesFullRows(selectionBox, columns.length);
                     return (
-                      <tr
-                        key={index}
-                        onContextMenu={(event) => {
-                          event.preventDefault();
-                          setRowMenu({ x: event.clientX, y: event.clientY, doc });
-                        }}
-                      >
-                        <td className="rownum-col">{skip + index + 1}</td>
-                        {columns.map((column) => {
+                      <tr key={index} className={clsx(rowSelected && "row-selected")}>
+                        <td
+                          className={clsx("rownum-col", rowSelected && "rownum-selected")}
+                          onMouseDown={(event) => selectWholeRow(event, index)}
+                          onContextMenu={(event) => openRowMenu(event, index)}
+                        >
+                          {skip + index + 1}
+                        </td>
+                        {columns.map((column, cellIndex) => {
                           const value = record[column];
                           const text = displayValue(value);
                           return (
@@ -572,8 +920,16 @@ export function MongoTab({ tab }: { tab: MongoDocTab }) {
                                 "data-cell",
                                 value === null || value === undefined ? "cell-null" : "cell-text",
                                 column === "_id" && "mono",
+                                selectionContains(selection, index, cellIndex) && "cell-selected",
                               )}
                               title={text}
+                              onMouseDown={(event) =>
+                                startCellSelection(event, index, cellIndex)
+                              }
+                              onMouseEnter={() => enterCell(index, cellIndex)}
+                              onContextMenu={(event) =>
+                                openCellMenu(event, index, cellIndex)
+                              }
                               onDoubleClick={() =>
                                 setViewer({
                                   title: column,
@@ -728,6 +1084,11 @@ export function MongoTab({ tab }: { tab: MongoDocTab }) {
           {applied.filter ? " · filtered" : ""}
           {applied.sort ? " · sorted" : ""}
         </span>
+        {selectionBox ? (
+          <span className="selection-summary" role="status">
+            {describeSelection(selectionBox)} selected · ⌘C copies
+          </span>
+        ) : null}
         <span className="spacer" />
         <label className="page-size">
           Skip
@@ -891,13 +1252,21 @@ export function MongoTab({ tab }: { tab: MongoDocTab }) {
         />
       ) : null}
 
-      {rowMenu ? (
+      {menu ? (
         <ContextMenu
-          x={rowMenu.x}
-          y={rowMenu.y}
-          items={rowMenuItems}
-          onClose={() => setRowMenu(null)}
-          label="Document actions"
+          x={menu.x}
+          y={menu.y}
+          items={menuItems}
+          onClose={() => setMenu(null)}
+          label={
+            menu.target === "row"
+              ? "Document actions"
+              : menu.target === "column"
+                ? `Column ${columns[menu.columnIndex] ?? ""} actions`
+                : menu.target === "all"
+                  ? "All cells actions"
+                  : "Cell actions"
+          }
         />
       ) : null}
     </div>

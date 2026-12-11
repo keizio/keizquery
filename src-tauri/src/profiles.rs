@@ -70,6 +70,13 @@ impl ProfileStore {
         if profile.name.trim().is_empty() {
             return Err(AppError::validation("Connection name is required."));
         }
+        if let Some(uri) = &profile.connection_string {
+            if crate::connstr::has_password(uri) {
+                return Err(AppError::validation(
+                    "A connection string is stored without its password.",
+                ));
+            }
+        }
         if profile.host.trim().is_empty() {
             return Err(AppError::validation("Host is required."));
         }
@@ -108,6 +115,8 @@ impl ProfileStore {
         self.persist(&items)?;
         drop(items);
         let _ = delete_password(id);
+        let _ = delete_ssh_password(id);
+        let _ = delete_ssh_passphrase(id);
         Ok(())
     }
 
@@ -156,6 +165,77 @@ pub fn delete_password(id: &str) -> AppResult<()> {
     }
 }
 
+fn ssh_entry(id: &str, kind: &str) -> AppResult<keyring::Entry> {
+    keyring::Entry::new(SERVICE, &format!("{id}:{kind}")).map_err(AppError::from)
+}
+
+pub fn set_ssh_password(id: &str, password: &str) -> AppResult<()> {
+    ssh_entry(id, "ssh")?.set_password(password)?;
+    Ok(())
+}
+
+pub fn get_ssh_password(id: &str) -> AppResult<Option<String>> {
+    match ssh_entry(id, "ssh")?.get_password() {
+        Ok(pw) => Ok(Some(pw)),
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(err) => Err(AppError::from(err)),
+    }
+}
+
+pub fn delete_ssh_password(id: &str) -> AppResult<()> {
+    match ssh_entry(id, "ssh")?.delete_credential() {
+        Ok(()) => Ok(()),
+        Err(keyring::Error::NoEntry) => Ok(()),
+        Err(err) => Err(AppError::from(err)),
+    }
+}
+
+pub fn set_ssh_passphrase(id: &str, passphrase: &str) -> AppResult<()> {
+    ssh_entry(id, "ssh-key")?.set_password(passphrase)?;
+    Ok(())
+}
+
+pub fn get_ssh_passphrase(id: &str) -> AppResult<Option<String>> {
+    match ssh_entry(id, "ssh-key")?.get_password() {
+        Ok(pw) => Ok(Some(pw)),
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(err) => Err(AppError::from(err)),
+    }
+}
+
+pub fn delete_ssh_passphrase(id: &str) -> AppResult<()> {
+    match ssh_entry(id, "ssh-key")?.delete_credential() {
+        Ok(()) => Ok(()),
+        Err(keyring::Error::NoEntry) => Ok(()),
+        Err(err) => Err(AppError::from(err)),
+    }
+}
+
+/// Read a saved SSH secret without letting a locked keychain block the command.
+pub async fn ssh_password_async(id: &str) -> Option<String> {
+    let id = id.to_string();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(get_ssh_password(&id).ok().flatten());
+    });
+    match tokio::time::timeout(std::time::Duration::from_secs(2), rx).await {
+        Ok(Ok(value)) => value,
+        _ => None,
+    }
+}
+
+pub async fn ssh_passphrase_async(id: &str) -> Option<String> {
+    let id = id.to_string();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(get_ssh_passphrase(&id).ok().flatten());
+    });
+    match tokio::time::timeout(std::time::Duration::from_secs(2), rx).await {
+        Ok(Ok(value)) => value,
+        _ => None,
+    }
+}
+
 pub fn new_profile(input: crate::types::ConnectionInput) -> ConnectionProfile {
     ConnectionProfile {
         id: input.id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
@@ -172,6 +252,8 @@ pub fn new_profile(input: crate::types::ConnectionInput) -> ConnectionProfile {
         ssl: input.ssl.unwrap_or_default(),
         color: input.color,
         read_only: input.read_only.unwrap_or(false),
+        connection_string: input.connection_string.filter(|uri| !uri.trim().is_empty()),
+        ssh: input.ssh,
         created_at: String::new(),
     }
 }

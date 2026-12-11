@@ -33,6 +33,8 @@ const FILTERS: Record<TransferFormat, { name: string; extensions: string[] }[]> 
   csv: [{ name: "CSV", extensions: ["csv"] }],
   json: [{ name: "JSON", extensions: ["json"] }],
   sql: [{ name: "SQL script", extensions: ["sql"] }],
+  xlsx: [{ name: "Excel workbook", extensions: ["xlsx"] }],
+  xml: [{ name: "XML", extensions: ["xml"] }],
 };
 
 function fileNameOf(path: string): string {
@@ -52,7 +54,7 @@ export function ExportDialog({ connectionId, database, table, result, onClose }:
   const [error, setError] = useState<IpcError | null>(null);
 
   const availableFormats = useMemo<TransferFormat[]>(
-    () => (isResult ? ["csv", "json"] : ["csv", "json", "sql"]),
+    () => (isResult ? ["csv", "json"] : ["csv", "json", "sql", "xlsx", "xml"]),
     [isResult],
   );
 

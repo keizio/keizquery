@@ -44,6 +44,49 @@ impl Default for SslMode {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum SshAuth {
+    Password,
+    Key,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshConfig {
+    pub enabled: bool,
+    pub host: String,
+    #[serde(default = "default_ssh_port")]
+    pub port: u16,
+    pub username: String,
+    pub auth: SshAuth,
+    #[serde(default)]
+    pub key_path: Option<String>,
+    #[serde(default)]
+    pub remote_host: Option<String>,
+    #[serde(default)]
+    pub remote_port: Option<u16>,
+    #[serde(default)]
+    pub host_key_fingerprint: Option<String>,
+}
+
+fn default_ssh_port() -> u16 {
+    22
+}
+
+impl SshConfig {
+    pub fn remote_host<'a>(&'a self, profile: &'a ConnectionProfile) -> &'a str {
+        self.remote_host
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or(&profile.host)
+    }
+
+    pub fn remote_port(&self, profile: &ConnectionProfile) -> u16 {
+        self.remote_port.filter(|port| *port > 0).unwrap_or(profile.port)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectionProfile {
@@ -58,6 +101,11 @@ pub struct ConnectionProfile {
     pub color: Option<String>,
     pub read_only: bool,
     pub created_at: String,
+    /// Original URI without its password. The password lives in the keychain.
+    #[serde(default)]
+    pub connection_string: Option<String>,
+    #[serde(default)]
+    pub ssh: Option<SshConfig>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -74,6 +122,19 @@ pub struct ConnectionInput {
     pub ssl: Option<SslMode>,
     pub color: Option<String>,
     pub read_only: Option<bool>,
+    /// Optional URI. Its scheme selects the dialect and its host, port, user and
+    /// database replace the matching fields. A password in the URI is moved to
+    /// the keychain and stripped before the profile is saved.
+    #[serde(default)]
+    pub connection_string: Option<String>,
+    #[serde(default)]
+    pub ssh: Option<SshConfig>,
+    /// Write-only; moved to the OS keychain, never stored in the profile.
+    #[serde(default)]
+    pub ssh_password: Option<String>,
+    /// Write-only; passphrase for the SSH private key.
+    #[serde(default)]
+    pub ssh_key_passphrase: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -94,7 +155,7 @@ pub struct DbObject {
     pub comment: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "k", rename_all = "lowercase")]
 pub enum Cell {
     Null,
@@ -333,6 +394,40 @@ pub struct ImportResult {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct CopySqlRequest {
+    pub connection_id: String,
+    pub database: String,
+    pub table: String,
+    /// `insert` or `update`.
+    pub mode: String,
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<Cell>>,
+    /// Primary-key columns, required for `update`.
+    #[serde(default)]
+    pub keys: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MongoCopyRequest {
+    pub connection_id: String,
+    pub database: String,
+    pub collection: String,
+    /// `insert` or `update`.
+    pub mode: String,
+    /// Relaxed extended JSON documents.
+    pub docs: Vec<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CopyTextResult {
+    pub text: String,
+    pub rows: usize,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct MongoFindRequest {
     pub connection_id: String,
     pub database: String,
@@ -420,4 +515,259 @@ pub struct TransferResult {
     pub duration_ms: u64,
     pub warnings: Vec<String>,
     pub errors: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshHostKeyInfo {
+    pub fingerprint: String,
+    pub algorithm: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CancelResult {
+    pub requested: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompareTableRequest {
+    pub source_connection_id: String,
+    pub source_database: String,
+    pub source_table: String,
+    pub target_connection_id: String,
+    pub target_database: String,
+    pub target_table: String,
+    #[serde(default)]
+    pub key_columns: Option<Vec<String>>,
+    pub max_rows: u32,
+    pub include_deletes: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RowChange {
+    pub kind: String,
+    pub key: Vec<Cell>,
+    #[serde(default)]
+    pub before: Option<Vec<Cell>>,
+    #[serde(default)]
+    pub after: Option<Vec<Cell>>,
+    #[serde(default)]
+    pub changed_columns: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RowDiffPreview {
+    pub columns: Vec<String>,
+    pub inserts: usize,
+    pub updates: usize,
+    pub deletes: usize,
+    pub unchanged: usize,
+    pub truncated: bool,
+    pub key_columns: Vec<String>,
+    pub sample: Vec<RowChange>,
+    pub diff_id: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SchemaDiffRequest {
+    pub source_connection_id: String,
+    pub source_database: String,
+    pub target_connection_id: String,
+    pub target_database: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SchemaDiffTable {
+    pub name: String,
+    pub status: String,
+    pub statements: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SchemaDiffPreview {
+    pub tables: Vec<SchemaDiffTable>,
+    pub diff_id: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffApplyResult {
+    pub statements: usize,
+    pub affected_rows: u64,
+    pub diff_id: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupRequest {
+    pub connection_id: String,
+    pub database: String,
+    pub path: String,
+    pub include_schema: bool,
+    pub include_data: bool,
+    #[serde(default)]
+    pub tables: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupResult {
+    pub path: String,
+    pub tables: usize,
+    pub rows: u64,
+    pub bytes: u64,
+    pub warnings: Vec<String>,
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreRequest {
+    pub connection_id: String,
+    pub database: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreResult {
+    pub statements: usize,
+    pub errors: Vec<String>,
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduledJob {
+    #[serde(default)]
+    pub id: String,
+    pub name: String,
+    pub connection_id: String,
+    pub database: String,
+    pub sql: String,
+    pub interval_minutes: u32,
+    pub enabled: bool,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub last_run_at: Option<String>,
+    #[serde(default)]
+    pub last_status: Option<String>,
+    #[serde(default)]
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JobRun {
+    pub job_id: String,
+    pub job_name: String,
+    pub at: String,
+    pub ok: bool,
+    pub rows: u64,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DbUser {
+    pub name: String,
+    pub host: Option<String>,
+    pub is_role: bool,
+    pub can_login: bool,
+    pub superuser: bool,
+    pub attributes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GrantEntry {
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateDbUserRequest {
+    pub connection_id: String,
+    pub name: String,
+    #[serde(default)]
+    pub host: Option<String>,
+    pub password: Option<String>,
+    #[serde(default)]
+    pub can_login: bool,
+    #[serde(default)]
+    pub superuser: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DropDbUserRequest {
+    pub connection_id: String,
+    pub name: String,
+    #[serde(default)]
+    pub host: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GrantsRequest {
+    pub connection_id: String,
+    pub name: String,
+    #[serde(default)]
+    pub host: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrivilegeRequest {
+    pub connection_id: String,
+    pub name: String,
+    #[serde(default)]
+    pub host: Option<String>,
+    pub privilege: String,
+    pub database: String,
+    #[serde(default)]
+    pub table: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GraphColumn {
+    pub name: String,
+    pub type_name: String,
+    pub primary_key: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GraphTable {
+    pub name: String,
+    pub columns: Vec<GraphColumn>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GraphRelationship {
+    pub name: String,
+    pub from_table: String,
+    pub from_columns: Vec<String>,
+    pub to_table: String,
+    pub to_columns: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SchemaGraph {
+    pub tables: Vec<GraphTable>,
+    pub relationships: Vec<GraphRelationship>,
+    pub truncated: bool,
 }

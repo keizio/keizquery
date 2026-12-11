@@ -11,7 +11,6 @@ use tauri::State;
 use crate::db;
 use crate::ddl;
 use crate::error::{AppError, AppResult};
-use crate::profiles;
 use crate::query;
 use crate::schema;
 use crate::state::AppState;

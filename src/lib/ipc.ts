@@ -10,6 +10,24 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 
 export type Dialect = "mysql" | "mariadb" | "postgres" | "mongodb";
 export type SslMode = "disable" | "prefer" | "require";
+export type SshAuth = "password" | "key";
+
+export interface SshConfig {
+  enabled: boolean;
+  host: string;
+  port: number;
+  username: string;
+  auth: SshAuth;
+  keyPath?: string | null;
+  remoteHost?: string | null;
+  remotePort?: number | null;
+  hostKeyFingerprint?: string | null;
+}
+
+export interface SshHostKeyInfo {
+  fingerprint: string;
+  algorithm: string;
+}
 
 export interface ConnectionProfile {
   id: string;
@@ -22,6 +40,9 @@ export interface ConnectionProfile {
   ssl: SslMode;
   color: string | null;
   readOnly: boolean;
+  /** Sanitized URI (password removed); present when added from a connection string. */
+  connectionString?: string | null;
+  ssh?: SshConfig | null;
   createdAt: string; // ISO-8601
 }
 
@@ -37,6 +58,11 @@ export interface ConnectionInput {
   ssl?: SslMode;
   color?: string | null;
   readOnly?: boolean;
+  /** Raw URI on input; Rust strips the password before storing it. */
+  connectionString?: string | null;
+  ssh?: SshConfig | null;
+  sshPassword?: string | null;
+  sshKeyPassphrase?: string | null;
 }
 
 export interface ConnectionInfo {
@@ -182,7 +208,7 @@ export interface DdlPreview {
   warnings: string[];
 }
 
-export type TransferFormat = "csv" | "json" | "sql";
+export type TransferFormat = "csv" | "json" | "sql" | "xlsx" | "xml";
 
 export interface ExportRequest {
   connectionId: string;
@@ -220,6 +246,31 @@ export interface ImportResult {
   createdTable: boolean;
 }
 
+export type CopyMode = "insert" | "update";
+
+export interface CopySqlRequest {
+  connectionId: string;
+  database: string;
+  table: string;
+  mode: CopyMode;
+  columns: string[];
+  rows: Cell[][];
+  keys?: string[];
+}
+
+export interface MongoCopyRequest {
+  connectionId: string;
+  database: string;
+  collection: string;
+  mode: CopyMode;
+  docs: unknown[];
+}
+
+export interface CopyTextResult {
+  text: string;
+  rows: number;
+}
+
 export interface TransferRequest {
   sourceConnectionId: string;
   sourceDatabase: string;
@@ -238,6 +289,188 @@ export interface TransferResult {
   durationMs: number;
   warnings: string[];
   errors: string[];
+}
+
+export interface CancelResult {
+  requested: boolean;
+}
+
+export interface CompareTableRequest {
+  sourceConnectionId: string;
+  sourceDatabase: string;
+  sourceTable: string;
+  targetConnectionId: string;
+  targetDatabase: string;
+  targetTable: string;
+  keyColumns?: string[] | null;
+  maxRows: number;
+  includeDeletes: boolean;
+}
+
+export interface RowChange {
+  kind: "insert" | "update" | "delete";
+  key: Cell[];
+  before?: Cell[] | null;
+  after?: Cell[] | null;
+  changedColumns?: string[] | null;
+}
+
+export interface RowDiffPreview {
+  columns: string[];
+  inserts: number;
+  updates: number;
+  deletes: number;
+  unchanged: number;
+  truncated: boolean;
+  keyColumns: string[];
+  sample: RowChange[];
+  diffId: string;
+}
+
+export interface SchemaDiffRequest {
+  sourceConnectionId: string;
+  sourceDatabase: string;
+  targetConnectionId: string;
+  targetDatabase: string;
+}
+
+export interface SchemaDiffTable {
+  name: string;
+  status: "create" | "drop" | "alter" | "same";
+  statements: string[];
+  warnings: string[];
+}
+
+export interface SchemaDiffPreview {
+  tables: SchemaDiffTable[];
+  diffId: string;
+}
+
+export interface DiffApplyResult {
+  statements: number;
+  affectedRows: number;
+  diffId: string;
+}
+
+export interface BackupRequest {
+  connectionId: string;
+  database: string;
+  path: string;
+  includeSchema: boolean;
+  includeData: boolean;
+  tables?: string[] | null;
+}
+
+export interface BackupResult {
+  path: string;
+  tables: number;
+  rows: number;
+  bytes: number;
+  warnings: string[];
+  durationMs: number;
+}
+
+export interface RestoreRequest {
+  connectionId: string;
+  database: string;
+  path: string;
+}
+
+export interface RestoreResult {
+  statements: number;
+  errors: string[];
+  durationMs: number;
+}
+
+export interface ScheduledJob {
+  id: string;
+  name: string;
+  connectionId: string;
+  database: string;
+  sql: string;
+  intervalMinutes: number;
+  enabled: boolean;
+  createdAt: string;
+  lastRunAt?: string | null;
+  lastStatus?: string | null;
+  lastError?: string | null;
+}
+
+export interface JobRun {
+  jobId: string;
+  jobName: string;
+  at: string;
+  ok: boolean;
+  rows: number;
+  error?: string | null;
+}
+
+export interface DbUser {
+  name: string;
+  host?: string | null;
+  isRole: boolean;
+  canLogin: boolean;
+  superuser: boolean;
+  attributes: string[];
+}
+
+export interface GrantEntry {
+  text: string;
+}
+
+export interface CreateDbUserRequest {
+  connectionId: string;
+  name: string;
+  host?: string | null;
+  password?: string | null;
+  canLogin: boolean;
+  superuser: boolean;
+}
+
+export interface DropDbUserRequest {
+  connectionId: string;
+  name: string;
+  host?: string | null;
+}
+
+export interface GrantsRequest {
+  connectionId: string;
+  name: string;
+  host?: string | null;
+}
+
+export interface PrivilegeRequest {
+  connectionId: string;
+  name: string;
+  host?: string | null;
+  privilege: string;
+  database: string;
+  table?: string | null;
+}
+
+export interface GraphColumn {
+  name: string;
+  typeName: string;
+  primaryKey: boolean;
+}
+
+export interface GraphTable {
+  name: string;
+  columns: GraphColumn[];
+}
+
+export interface GraphRelationship {
+  name: string;
+  fromTable: string;
+  fromColumns: string[];
+  toTable: string;
+  toColumns: string[];
+}
+
+export interface SchemaGraph {
+  tables: GraphTable[];
+  relationships: GraphRelationship[];
+  truncated: boolean;
 }
 
 export interface MongoFindRequest {
@@ -295,6 +528,7 @@ export type IpcErrorCode =
   | "not_found"
   | "unsupported"
   | "io"
+  | "cancelled"
   | "internal";
 
 export class IpcError extends Error {
@@ -371,6 +605,10 @@ export function testConnection(input: ConnectionInput): Promise<ConnectionInfo> 
   return call<ConnectionInfo>("test_connection", { input });
 }
 
+export function probeSshHostKey(input: ConnectionInput): Promise<SshHostKeyInfo> {
+  return call<SshHostKeyInfo>("probe_ssh_host_key", { input });
+}
+
 export function connectConnection(id: string): Promise<ConnectionInfo> {
   return call<ConnectionInfo>("connect_connection", { id });
 }
@@ -416,8 +654,17 @@ export function executeQuery(
   database: string,
   sql: string,
   limit?: number,
+  queryId?: string | null,
 ): Promise<QueryResult> {
-  return call<QueryResult>("execute_query", { id, database, sql, limit });
+  return call<QueryResult>("execute_query", { id, database, sql, limit, queryId });
+}
+
+export function cancelQuery(queryId: string): Promise<CancelResult> {
+  return call<CancelResult>("cancel_query", { queryId });
+}
+
+export function terminateQuery(queryId: string): Promise<CancelResult> {
+  return call<CancelResult>("terminate_query", { queryId });
 }
 
 export function fetchRows(
@@ -487,6 +734,94 @@ export function transferTable(request: TransferRequest): Promise<TransferResult>
 
 export function importData(request: ImportRequest): Promise<ImportResult> {
   return call<ImportResult>("import_data", { request });
+}
+
+/* -------------------------------------------------------------- comparison */
+
+export function compareTable(request: CompareTableRequest): Promise<RowDiffPreview> {
+  return call<RowDiffPreview>("compare_table", { request });
+}
+
+export function compareSchema(request: SchemaDiffRequest): Promise<SchemaDiffPreview> {
+  return call<SchemaDiffPreview>("compare_schema", { request });
+}
+
+export function applyDiff(diffId: string): Promise<DiffApplyResult> {
+  return call<DiffApplyResult>("apply_diff", { diffId });
+}
+
+/* ----------------------------------------------------------- backup/restore */
+
+export function backupDatabase(request: BackupRequest): Promise<BackupResult> {
+  return call<BackupResult>("backup_database", { request });
+}
+
+export function restoreDatabase(request: RestoreRequest): Promise<RestoreResult> {
+  return call<RestoreResult>("restore_database", { request });
+}
+
+/* ------------------------------------------------------------- jobs */
+
+export function listJobs(): Promise<ScheduledJob[]> {
+  return call<ScheduledJob[]>("list_jobs");
+}
+
+export function saveJob(job: ScheduledJob): Promise<ScheduledJob> {
+  return call<ScheduledJob>("save_job", { job });
+}
+
+export function deleteJob(id: string): Promise<void> {
+  return call<void>("delete_job", { id });
+}
+
+export function runJobNow(id: string): Promise<JobRun> {
+  return call<JobRun>("run_job_now", { id });
+}
+
+export function listJobRuns(): Promise<JobRun[]> {
+  return call<JobRun[]>("list_job_runs");
+}
+
+/* --------------------------------------------------------- users / roles */
+
+export function listDbUsers(connectionId: string): Promise<DbUser[]> {
+  return call<DbUser[]>("list_db_users", { connectionId });
+}
+
+export function createDbUser(request: CreateDbUserRequest): Promise<void> {
+  return call<void>("create_db_user", { request });
+}
+
+export function dropDbUser(request: DropDbUserRequest): Promise<void> {
+  return call<void>("drop_db_user", { request });
+}
+
+export function listGrants(request: GrantsRequest): Promise<GrantEntry[]> {
+  return call<GrantEntry[]>("list_grants", { request });
+}
+
+export function grantPrivilege(request: PrivilegeRequest): Promise<void> {
+  return call<void>("grant_privilege", { request });
+}
+
+export function revokePrivilege(request: PrivilegeRequest): Promise<void> {
+  return call<void>("revoke_privilege", { request });
+}
+
+/* ------------------------------------------------------------ ER graph */
+
+export function getSchemaGraph(id: string, database: string): Promise<SchemaGraph> {
+  return call<SchemaGraph>("get_schema_graph", { id, database });
+}
+
+/* --------------------------------------------------------------- clipboard */
+
+export function copySql(request: CopySqlRequest): Promise<CopyTextResult> {
+  return call<CopyTextResult>("copy_sql", { request });
+}
+
+export function mongoCopy(request: MongoCopyRequest): Promise<CopyTextResult> {
+  return call<CopyTextResult>("mongo_copy", { request });
 }
 
 /* ------------------------------------------------------------------ mongo */

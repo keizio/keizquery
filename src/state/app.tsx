@@ -25,7 +25,12 @@ import {
 import { newId, loadPrefs, savePrefs, type Prefs } from "../lib/storage";
 import { useToast } from "../components/ui/Toast";
 
-export type TabKind = "query" | "table-data" | "designer" | "mongo-collection";
+export type TabKind =
+  | "query"
+  | "table-data"
+  | "designer"
+  | "mongo-collection"
+  | "er-diagram";
 
 interface TabBase {
   id: string;
@@ -62,7 +67,18 @@ export interface MongoDocTab extends TabBase {
   collection: string;
 }
 
-export type DocTab = QueryDocTab | TableDataDocTab | DesignerDocTab | MongoDocTab;
+export interface ErDocTab extends TabBase {
+  kind: "er-diagram";
+  connectionId: string;
+  database: string;
+}
+
+export type DocTab =
+  | QueryDocTab
+  | TableDataDocTab
+  | DesignerDocTab
+  | MongoDocTab
+  | ErDocTab;
 
 export type ConnectionStatus = "idle" | "connecting" | "connected" | "error";
 
@@ -125,6 +141,10 @@ interface AppStore {
     database: string,
     collection: string,
   ) => Promise<MongoDocTab | null>;
+  openErDiagram: (
+    connectionId: string,
+    database: string,
+  ) => Promise<ErDocTab | null>;
   sidebarWidth: number;
   setSidebarWidth: (value: number) => void;
   terminalOpen: boolean;
@@ -623,6 +643,35 @@ export function AppProvider({ children }: { children: ReactNode }) {
     [activate, commitTabs, ensureConnected],
   );
 
+  const openErDiagram = useCallback(
+    async (connectionId: string, database: string) => {
+      const runtime = await ensureConnected(connectionId);
+      if (!runtime) return null;
+      const existing = tabsRef.current.find(
+        (tab): tab is ErDocTab =>
+          tab.kind === "er-diagram" &&
+          tab.connectionId === connectionId &&
+          tab.database === database,
+      );
+      if (existing) {
+        activate(existing.id);
+        return existing;
+      }
+      const tab: ErDocTab = {
+        id: newId("tab"),
+        kind: "er-diagram",
+        title: `${database} — relationships`,
+        dirty: false,
+        connectionId,
+        database,
+      };
+      commitTabs([...tabsRef.current, tab]);
+      activate(tab.id);
+      return tab;
+    },
+    [activate, commitTabs, ensureConnected],
+  );
+
   /* --------------------------------------------------------------- prefs */
 
   const setSidebarWidth = useCallback((value: number) => {
@@ -689,6 +738,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       openTableData,
       openDesigner,
       openMongoCollection,
+      openErDiagram,
       sidebarWidth,
       setSidebarWidth,
       terminalOpen,
@@ -728,6 +778,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       openTableData,
       openDesigner,
       openMongoCollection,
+      openErDiagram,
       sidebarWidth,
       setSidebarWidth,
       terminalOpen,

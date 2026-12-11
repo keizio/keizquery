@@ -14,12 +14,15 @@ import {
   Square,
   Table2,
   Trash,
+  WandSparkles,
   X,
 } from "lucide-react";
 import clsx from "clsx";
 import {
+  cancelQuery,
   executeQuery,
   getTableSchema,
+  terminateQuery,
   toIpcError,
   type IpcError,
   type QueryResult,
@@ -43,6 +46,9 @@ import { Dialog } from "../ui/Dialog";
 import { ConfirmDialog } from "../ui/ConfirmDialog";
 import { EmptyState, ErrorState, Spinner } from "../ui/Feedback";
 import { ResultGrid } from "./ResultGrid";
+import { PlanView } from "./PlanView";
+import { QueryBuilder } from "./QueryBuilder";
+import { parseExplain, type ParsedPlan } from "../../lib/explain";
 import { SqlEditor, type SqlEditorHandle } from "./SqlEditor";
 import { ExportDialog } from "../transfer/ExportDialog";
 
@@ -91,8 +97,10 @@ export function QueryTab({ tab }: { tab: QueryDocTab }) {
   const [error, setError] = useState<IpcError | null>(null);
   const [running, setRunning] = useState(false);
   const [runNote, setRunNote] = useState<string | null>(null);
-  const [activePane, setActivePane] = useState<"result" | "messages">("result");
-  const [panel, setPanel] = useState<"history" | "snippets" | null>(null);
+  const [cancelState, setCancelState] = useState<"idle" | "requested" | "force">("idle");
+  const [activePane, setActivePane] = useState<"result" | "messages" | "plan">("result");
+  const [plan, setPlan] = useState<ParsedPlan | null>(null);
+  const [panel, setPanel] = useState<"history" | "snippets" | "builder" | null>(null);
   const [history, setHistory] = useState<HistoryEntry[]>(() => loadHistory());
   const [snippets, setSnippets] = useState<Snippet[]>(() => loadSnippets());
   const [historyFilter, setHistoryFilter] = useState("");
@@ -105,6 +113,8 @@ export function QueryTab({ tab }: { tab: QueryDocTab }) {
   const editorRef = useRef<SqlEditorHandle>(null);
   const runToken = useRef(0);
   const cancelled = useRef(false);
+  const queryIdRef = useRef<string | null>(null);
+  const cancelTimer = useRef<number | null>(null);
   const dirtyRef = useRef(tab.dirty);
   const dragRef = useRef<{ startY: number; startHeight: number } | null>(null);
 
@@ -130,6 +140,14 @@ export function QueryTab({ tab }: { tab: QueryDocTab }) {
         .map((object) => object.name)
         .join("\u0000"),
     [namespace?.objects],
+  );
+
+  const builderTables = useMemo(
+    () =>
+      Object.entries(schema)
+        .filter(([name]) => !name.includes("."))
+        .map(([name, columns]) => ({ name, columns })),
+    [schema],
   );
 
   useEffect(() => {
@@ -198,18 +216,25 @@ export function QueryTab({ tab }: { tab: QueryDocTab }) {
     return editorRef.current?.getAll() ?? sqlText;
   };
 
-  const run = async (source: "all" | "selection", explain = false) => {
+  const run = async (source: "all" | "selection", explain = false, override?: string) => {
     if (running) {
-      notify("A statement is already running. Press Stop to stop waiting.", "info");
+      notify("A statement is already running. Press Stop to cancel it on the server.", "info");
       return;
     }
-    const sql = statementForRun(source);
+    const sql = override ?? statementForRun(source);
     if (!sql || !sql.trim()) {
       notify("Nothing to run.", "info");
       return;
     }
     const token = ++runToken.current;
     cancelled.current = false;
+    const queryId = newId("q");
+    queryIdRef.current = queryId;
+    if (cancelTimer.current !== null) {
+      window.clearTimeout(cancelTimer.current);
+      cancelTimer.current = null;
+    }
+    setCancelState("idle");
     setRunning(true);
     setError(null);
     setRunNote(null);
@@ -220,10 +245,23 @@ export function QueryTab({ tab }: { tab: QueryDocTab }) {
       : sql;
     const started = performance.now();
     try {
-      const next = await executeQuery(tab.connectionId, tab.database, sqlToRun);
+      const next = await executeQuery(
+        tab.connectionId,
+        tab.database,
+        sqlToRun,
+        undefined,
+        queryId,
+      );
       if (token !== runToken.current || cancelled.current) return;
       setResult(next);
-      setActivePane(next.columns.length > 0 ? "result" : "messages");
+      if (explain) {
+        const parsed = parseExplain(next, profile?.dialect ?? "mysql");
+        setPlan(parsed);
+        setActivePane(parsed ? "plan" : "messages");
+      } else {
+        setPlan(null);
+        setActivePane(next.columns.length > 0 ? "result" : "messages");
+      }
       const currentText = sqlRef.current;
       const stillDirty = currentText !== sql;
       dirtyRef.current = stillDirty;
@@ -247,6 +285,26 @@ export function QueryTab({ tab }: { tab: QueryDocTab }) {
     } catch (caught) {
       if (token !== runToken.current || cancelled.current) return;
       const ipcError = toIpcError(caught);
+      if (ipcError.code === "cancelled") {
+        setError(null);
+        setActivePane("messages");
+        setRunNote("Query cancelled on the server.");
+        setHistory(
+          pushHistory({
+            id: newId("hist"),
+            sql,
+            connectionId: tab.connectionId,
+            connectionName: profile?.name ?? "Unknown",
+            database: tab.database,
+            at: Date.now(),
+            durationMs: performance.now() - started,
+            rows: 0,
+            ok: false,
+            error: "cancelled",
+          }),
+        );
+        return;
+      }
       setError(ipcError);
       setActivePane("messages");
       setHistory(
@@ -264,7 +322,15 @@ export function QueryTab({ tab }: { tab: QueryDocTab }) {
         }),
       );
     } finally {
-      if (token === runToken.current) setRunning(false);
+      if (cancelTimer.current !== null) {
+        window.clearTimeout(cancelTimer.current);
+        cancelTimer.current = null;
+      }
+      if (token === runToken.current) {
+        queryIdRef.current = null;
+        setRunning(false);
+        setCancelState("idle");
+      }
     }
   };
 
@@ -285,16 +351,40 @@ export function QueryTab({ tab }: { tab: QueryDocTab }) {
     return () => window.removeEventListener("keydown", onKey);
   }, [activeTabId, tab.id]);
 
-  const stop = () => {
+  const stop = async () => {
     if (!running) return;
-    cancelled.current = true;
-    runToken.current += 1;
-    setRunning(false);
-    setRunNote(
-      "Stopped waiting for the result. The IPC contract has no cancel command, so the server may still be executing the statement.",
-    );
-    notify("Stopped waiting for the server.", "info");
+    const queryId = queryIdRef.current;
+    setCancelState("requested");
+    setRunNote("Cancel requested from the server…");
+    if (queryId) {
+      try {
+        await cancelQuery(queryId);
+      } catch (caught) {
+        setRunNote(`Could not cancel: ${toIpcError(caught).message}`);
+      }
+    }
+    if (cancelTimer.current !== null) window.clearTimeout(cancelTimer.current);
+    cancelTimer.current = window.setTimeout(() => {
+      setCancelState((current) => (current === "requested" ? "force" : current));
+    }, 5000);
   };
+
+  const forceTerminate = async () => {
+    const queryId = queryIdRef.current;
+    if (!queryId) return;
+    setRunNote("Terminating the server session…");
+    try {
+      await terminateQuery(queryId);
+    } catch (caught) {
+      setRunNote(`Could not terminate: ${toIpcError(caught).message}`);
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      if (cancelTimer.current !== null) window.clearTimeout(cancelTimer.current);
+    };
+  }, []);
 
   const loadSql = (sql: string) => {
     sqlRef.current = sql;
@@ -412,11 +502,21 @@ export function QueryTab({ tab }: { tab: QueryDocTab }) {
           Explain
         </button>
         {running ? (
-          <button type="button" className="btn btn-sm btn-danger-ghost" onClick={stop}>
+          <button type="button" className="btn btn-sm btn-danger-ghost" onClick={() => void stop()}>
             <Square size={12} />
             Stop
           </button>
         ) : null}
+        <button
+          type="button"
+          className={clsx("icon-button", panel === "builder" && "icon-button-active")}
+          aria-label="Visual query builder"
+          title="Visual query builder"
+          aria-pressed={panel === "builder"}
+          onClick={() => setPanel(panel === "builder" ? null : "builder")}
+        >
+          <WandSparkles size={14} />
+        </button>
         <span className="toolbar-divider" />
         <button
           type="button"
@@ -501,6 +601,18 @@ export function QueryTab({ tab }: { tab: QueryDocTab }) {
                 Result
                 {result ? <span className="pane-count">{formatCount(result.rowCount, "rows")}</span> : null}
               </button>
+              {plan ? (
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={activePane === "plan"}
+                  className={clsx("pane-tab", activePane === "plan" && "pane-tab-active")}
+                  onClick={() => setActivePane("plan")}
+                >
+                  <ListTree size={12} />
+                  Plan
+                </button>
+              ) : null}
               <button
                 type="button"
                 role="tab"
@@ -549,6 +661,15 @@ export function QueryTab({ tab }: { tab: QueryDocTab }) {
               <div className="notice-bar" role="status">
                 <Info size={13} aria-hidden="true" />
                 <span>{runNote}</span>
+                {cancelState === "force" && running ? (
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-danger-ghost"
+                    onClick={() => void forceTerminate()}
+                  >
+                    Force terminate session
+                  </button>
+                ) : null}
                 <button
                   type="button"
                   className="icon-button icon-button-xs"
@@ -561,7 +682,9 @@ export function QueryTab({ tab }: { tab: QueryDocTab }) {
             ) : null}
 
             <div className="result-content">
-              {activePane === "result" ? (
+              {activePane === "plan" && plan ? (
+                <PlanView plan={plan} />
+              ) : activePane === "result" ? (
                 error ? (
                   <ErrorState error={error} compact />
                 ) : result ? (
@@ -590,7 +713,24 @@ export function QueryTab({ tab }: { tab: QueryDocTab }) {
           </div>
         </div>
 
-        {panel ? (
+        {panel === "builder" ? (
+          <aside className="query-panel" aria-label="Visual query builder">
+            <QueryBuilder
+              dialect={profile?.dialect ?? "mysql"}
+              database={tab.database}
+              tables={builderTables}
+              onInsert={(sql) => {
+                loadSql(sql);
+              }}
+              onRun={(sql) => {
+                loadSql(sql);
+                setPanel(null);
+                void run("all", false, sql);
+              }}
+              onClose={() => setPanel(null)}
+            />
+          </aside>
+        ) : panel ? (
           <aside className="query-panel" aria-label={panel === "history" ? "Query history" : "Snippets"}>
             <div className="pane-tabs">
               <button

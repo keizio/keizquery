@@ -1,3 +1,4 @@
+use std::str::FromStr;
 use std::time::{Duration, Instant};
 
 use sqlx::mysql::{MySqlConnectOptions, MySqlPool, MySqlPoolOptions, MySqlSslMode};
@@ -43,7 +44,8 @@ pub async fn pool_for(state: &AppState, id: &str) -> AppResult<PoolKind> {
 
     let profile = profile(state, id)?;
     let password = crate::profiles::password_async(id).await;
-    let kind = build_pool(&profile, password.as_deref()).await?;
+    let (host, port) = endpoint_for(state, &profile).await?;
+    let kind = build_pool_at(&profile, password.as_deref(), &host, port).await?;
     let mut pools = state.pools.lock().unwrap_or_else(|e| e.into_inner());
     pools.insert(
         id.to_string(),
@@ -53,6 +55,21 @@ pub async fn pool_for(state: &AppState, id: &str) -> AppResult<PoolKind> {
         },
     );
     Ok(kind)
+}
+
+/// Resolve where the driver should connect. With SSH enabled this is the local
+/// forwarding listener; otherwise it is the configured server.
+pub async fn endpoint_for(
+    state: &AppState,
+    profile: &ConnectionProfile,
+) -> AppResult<(String, u16)> {
+    if let Some(ssh) = profile.ssh.as_ref().filter(|config| config.enabled) {
+        let port = crate::ssh::ensure_tunnel(state, profile).await?;
+        let _ = ssh;
+        Ok(("127.0.0.1".to_string(), port))
+    } else {
+        Ok((profile.host.clone(), profile.port))
+    }
 }
 
 pub async fn drop_pool(state: &AppState, id: &str) {
@@ -86,6 +103,61 @@ fn pg_ssl(mode: SslMode) -> PgSslMode {
 }
 
 pub fn mongo_uri(profile: &ConnectionProfile, password: Option<&str>) -> String {
+    mongo_uri_at(profile, password, None)
+}
+
+fn rewrite_uri_endpoint(uri: &str, host: &str, port: u16) -> String {
+    let Some(scheme_end) = uri.find("://") else {
+        return uri.to_string();
+    };
+    let auth_start = scheme_end + 3;
+    let auth_end = uri[auth_start..]
+        .find(['/', '?', '#'])
+        .map(|index| auth_start + index)
+        .unwrap_or(uri.len());
+    let authority = &uri[auth_start..auth_end];
+    let userinfo = authority
+        .rfind('@')
+        .map(|at| &authority[..=at])
+        .unwrap_or("");
+    let host_text = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    format!(
+        "{}{}{}:{}{}",
+        &uri[..auth_start],
+        userinfo,
+        host_text,
+        port,
+        &uri[auth_end..]
+    )
+}
+
+fn mongo_uri_at(
+    profile: &ConnectionProfile,
+    password: Option<&str>,
+    endpoint: Option<(&str, u16)>,
+) -> String {
+    if let Some(uri) = profile
+        .connection_string
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+    {
+        let mut uri = crate::connstr::with_password(uri, &profile.username, password.unwrap_or(""));
+        if let Some((host, port)) = endpoint {
+            uri = rewrite_uri_endpoint(&uri, host, port);
+        }
+        if !uri_has_param(&uri, "appName") {
+            uri = append_uri_param(&uri, "appName=keizquery");
+        }
+        if !uri_has_param(&uri, "serverSelectionTimeoutMS") {
+            uri = append_uri_param(&uri, "serverSelectionTimeoutMS=8000");
+        }
+        return uri;
+    }
+    let (host, port) = endpoint.unwrap_or((&profile.host, profile.port));
     let mut auth = String::new();
     if !profile.username.is_empty() {
         auth.push_str(&urlencoding::encode(&profile.username));
@@ -99,7 +171,12 @@ pub fn mongo_uri(profile: &ConnectionProfile, password: Option<&str>) -> String 
     }
     let db = profile.database.clone().unwrap_or_default();
     let auth_source = if db.is_empty() { "admin" } else { db.as_str() };
-    let mut uri = format!("mongodb://{auth}{}:{}", profile.host, profile.port);
+    let host_text = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    let mut uri = format!("mongodb://{auth}{host_text}:{port}");
     if !db.is_empty() {
         uri.push('/');
         uri.push_str(&urlencoding::encode(&db));
@@ -111,17 +188,51 @@ pub fn mongo_uri(profile: &ConnectionProfile, password: Option<&str>) -> String 
     uri
 }
 
+fn uri_has_param(uri: &str, key: &str) -> bool {
+    let Some((_, query)) = uri.split_once('?') else {
+        return false;
+    };
+    let query = query.split('#').next().unwrap_or("");
+    query
+        .split('&')
+        .filter_map(|pair| pair.split_once('=').map(|(name, _)| name))
+        .any(|found| found.eq_ignore_ascii_case(key))
+}
+
+fn append_uri_param(uri: &str, param: &str) -> String {
+    let separator = if uri.contains('?') { '&' } else { '?' };
+    format!("{uri}{separator}{param}")
+}
+
 pub async fn build_pool(
     profile: &ConnectionProfile,
     password: Option<&str>,
 ) -> AppResult<PoolKind> {
+    build_pool_at(profile, password, &profile.host, profile.port).await
+}
+
+pub async fn build_pool_at(
+    profile: &ConnectionProfile,
+    password: Option<&str>,
+    host: &str,
+    port: u16,
+) -> AppResult<PoolKind> {
     match profile.dialect {
         Dialect::Mysql | Dialect::Mariadb => {
-            let mut opts = MySqlConnectOptions::new()
-                .host(&profile.host)
-                .port(profile.port)
-                .username(&profile.username)
-                .ssl_mode(mysql_ssl(profile.ssl));
+            let mut opts = match profile.connection_string.as_deref() {
+                Some(uri) if !uri.trim().is_empty() => MySqlConnectOptions::from_str(uri)
+                    .map_err(|err| {
+                        AppError::validation(format!(
+                            "Invalid MySQL/MariaDB connection string: {err}"
+                        ))
+                    })?,
+                _ => MySqlConnectOptions::new()
+                    .host(host)
+                    .port(port)
+                    .username(&profile.username)
+                    .ssl_mode(mysql_ssl(profile.ssl)),
+            };
+            opts = opts.host(host).port(port);
             if let Some(pw) = password {
                 opts = opts.password(pw);
             }
@@ -141,14 +252,24 @@ pub async fn build_pool(
                 .database
                 .clone()
                 .unwrap_or_else(|| "postgres".to_string());
-            let mut opts = PgConnectOptions::new()
-                .host(&profile.host)
-                .port(profile.port)
-                .username(&profile.username)
-                .database(&db)
-                .ssl_mode(pg_ssl(profile.ssl));
+            let mut opts = match profile.connection_string.as_deref() {
+                Some(uri) if !uri.trim().is_empty() => PgConnectOptions::from_str(uri)
+                    .map_err(|err| {
+                        AppError::validation(format!("Invalid PostgreSQL connection string: {err}"))
+                    })?,
+                _ => PgConnectOptions::new()
+                    .host(host)
+                    .port(port)
+                    .username(&profile.username)
+                    .database(&db)
+                    .ssl_mode(pg_ssl(profile.ssl)),
+            };
+            opts = opts.host(host).port(port);
             if let Some(pw) = password {
                 opts = opts.password(pw);
+            }
+            if let Some(db) = &profile.database {
+                opts = opts.database(db);
             }
             opts = opts.disable_statement_logging();
             let pool = PgPoolOptions::new()
@@ -159,7 +280,12 @@ pub async fn build_pool(
             Ok(PoolKind::Pg(pool))
         }
         Dialect::Mongodb => {
-            let client = mongodb::Client::with_uri_str(mongo_uri(profile, password)).await?;
+            let client = mongodb::Client::with_uri_str(mongo_uri_at(
+                profile,
+                password,
+                Some((host, port)),
+            ))
+            .await?;
             Ok(PoolKind::Mongo(client))
         }
     }
@@ -259,4 +385,49 @@ pub async fn test_profile(
         PoolKind::Mongo(_) => {}
     }
     Ok(info)
+}
+
+#[cfg(test)]
+mod live_connstr {
+    use super::*;
+    use crate::types::{ConnectionInput, Dialect};
+
+    async fn check(uri: &str) {
+        let input = ConnectionInput {
+            id: None,
+            name: "live-connstr".into(),
+            dialect: Dialect::Mysql,
+            host: String::new(),
+            port: 0,
+            username: String::new(),
+            password: None,
+            database: None,
+            ssl: None,
+            color: None,
+            read_only: None,
+            connection_string: Some(uri.into()),
+            ssh: None,
+            ssh_password: None,
+            ssh_key_passphrase: None,
+        };
+        let (input, password) = crate::connstr::normalize_input(input).expect("normalize");
+        let profile = crate::profiles::new_profile(input);
+        let info = test_profile(&profile, password.as_deref())
+            .await
+            .unwrap_or_else(|err| panic!("{uri}: {err}"));
+        assert!(!info.server_version.is_empty(), "{uri}");
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn sql_and_mongo_connection_strings() {
+        for uri in [
+            "mysql://root:rootpw@127.0.0.1:13306/keizdb?ssl-mode=DISABLED",
+            "mariadb://root:rootpw@127.0.0.1:13307/keizdb?ssl-mode=DISABLED",
+            "postgres://postgres:rootpw@127.0.0.1:15432/keizdb?sslmode=disable",
+            "mongodb://127.0.0.1:17017/keizdb",
+        ] {
+            check(uri).await;
+        }
+    }
 }

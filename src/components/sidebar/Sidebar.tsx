@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowRightLeft,
+  CalendarClock,
   ChevronDown,
   ChevronRight,
   CircleExclamationPoint,
@@ -12,9 +13,11 @@ import {
   FilePlus,
   Folder,
   FolderOpen,
+  GitCompare,
   Pencil,
   Plug,
   Plus,
+  Network,
   RefreshCw,
   Search,
   SquareTerminal,
@@ -22,9 +25,12 @@ import {
   Trash,
   Unplug,
   Upload,
+  Users,
 } from "lucide-react";
+import { open, save } from "@tauri-apps/plugin-dialog";
 import clsx from "clsx";
 import {
+  backupDatabase,
   createDatabase as createSqlDatabase,
   deleteConnection,
   dropDatabase as dropSqlDatabase,
@@ -34,6 +40,7 @@ import {
   mongoDropDatabase,
   mongoRenameCollection,
   dropTable,
+  restoreDatabase,
   toIpcError,
   type ConnectionProfile,
   type DbObject,
@@ -50,6 +57,10 @@ import { ConnectionDialog } from "./ConnectionDialog";
 import { ExportDialog } from "../transfer/ExportDialog";
 import { ImportDialog } from "../transfer/ImportDialog";
 import { TransferDialog } from "../transfer/TransferDialog";
+import { CompareDialog } from "../compare/CompareDialog";
+import { SchemaCompareDialog } from "../compare/SchemaCompareDialog";
+import { JobsDialog } from "../ops/JobsDialog";
+import { UsersDialog } from "../ops/UsersDialog";
 
 interface MenuState {
   x: number;
@@ -131,6 +142,7 @@ export function Sidebar() {
     openTableData,
     openDesigner,
     openMongoCollection,
+    openErDiagram,
     requestTerminal,
     sidebarWidth,
   } = useApp();
@@ -179,6 +191,23 @@ export function Sidebar() {
   const [renameTo, setRenameTo] = useState("");
   const [renameError, setRenameError] = useState<string | null>(null);
   const [renaming, setRenaming] = useState(false);
+  const [compare, setCompare] = useState<{
+    connectionId: string;
+    database: string;
+    table: string;
+  } | null>(null);
+  const [schemaCompare, setSchemaCompare] = useState<{
+    connectionId: string;
+    database: string;
+  } | null>(null);
+  const [jobs, setJobs] = useState<{ connectionId: string; database: string } | null>(null);
+  const [users, setUsers] = useState<{ connectionId: string; database: string } | null>(null);
+  const [restore, setRestore] = useState<{
+    connectionId: string;
+    database: string;
+    path: string;
+  } | null>(null);
+  const [restoring, setRestoring] = useState(false);
   const [groupState, setGroupState] = useState<Record<string, boolean>>({});
   const [selected, setSelected] = useState<string | null>(null);
   const searchRef = useRef<HTMLInputElement>(null);
@@ -275,6 +304,28 @@ export function Sidebar() {
         icon: <SquareTerminal size={13} />,
         onSelect: () => requestTerminal(runtime.profile.id),
       },
+      ...(runtime.profile.dialect !== "mongodb"
+        ? [
+            {
+              label: "Scheduled jobs…",
+              icon: <CalendarClock size={13} />,
+              onSelect: () =>
+                setJobs({
+                  connectionId: runtime.profile.id,
+                  database: runtime.info?.databases[0] ?? "",
+                }),
+            },
+            {
+              label: "Users & roles…",
+              icon: <Users size={13} />,
+              onSelect: () =>
+                setUsers({
+                  connectionId: runtime.profile.id,
+                  database: runtime.info?.databases[0] ?? "",
+                }),
+            },
+          ]
+        : []),
       { label: "", separator: true },
       {
         label: "Edit connection",
@@ -336,6 +387,33 @@ export function Sidebar() {
             table: null,
           }),
       },
+      ...(!mongo
+        ? [
+            {
+              label: "Compare schema…",
+              icon: <GitCompare size={13} />,
+              onSelect: () =>
+                setSchemaCompare({ connectionId: runtime.profile.id, database }),
+            },
+            {
+              label: "Show relationships",
+              icon: <Network size={13} />,
+              onSelect: () => void openErDiagram(runtime.profile.id, database),
+            },
+            {
+              label: "Backup database…",
+              icon: <Download size={13} />,
+              onSelect: () => void runBackup(runtime.profile.id, database),
+            },
+            {
+              label: "Restore database…",
+              icon: <Upload size={13} />,
+              disabled: runtime.profile.readOnly,
+              hint: runtime.profile.readOnly ? "Read-only connection" : undefined,
+              onSelect: () => void chooseRestore(runtime.profile.id, database),
+            },
+          ]
+        : []),
       {
         label: "Refresh",
         icon: <RefreshCw size={13} />,
@@ -400,6 +478,17 @@ export function Sidebar() {
               icon: <Pencil size={13} />,
               disabled: object.kind === "view",
               onSelect: () => void openDesigner(runtime.profile.id, database, object.name),
+            },
+            {
+              label: "Compare data…",
+              icon: <ArrowRightLeft size={13} />,
+              disabled: object.kind === "view",
+              onSelect: () =>
+                setCompare({
+                  connectionId: runtime.profile.id,
+                  database,
+                  table: object.name,
+                }),
             },
           ]
         : []),
@@ -568,6 +657,70 @@ export function Sidebar() {
       notify("Could not delete the connection.", "error", toIpcError(error).message);
     } finally {
       setDeleting(false);
+    }
+  };
+
+  const runBackup = async (connectionId: string, database: string) => {
+    try {
+      const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-");
+      const path = await save({
+        defaultPath: `${database}-${stamp}.sql`,
+        filters: [{ name: "SQL dump", extensions: ["sql"] }],
+      });
+      if (!path) return;
+      const result = await backupDatabase({
+        connectionId,
+        database,
+        path,
+        includeSchema: true,
+        includeData: true,
+      });
+      notify(
+        `Backup written: ${result.tables} table(s), ${result.rows} row(s).`,
+        "success",
+        result.warnings.length > 0 ? result.warnings.join(" ") : undefined,
+      );
+    } catch (error) {
+      notify("Backup failed.", "error", toIpcError(error).message);
+    }
+  };
+
+  const chooseRestore = async (connectionId: string, database: string) => {
+    try {
+      const path = await open({
+        multiple: false,
+        directory: false,
+        filters: [{ name: "SQL dump", extensions: ["sql"] }],
+      });
+      if (typeof path === "string") setRestore({ connectionId, database, path });
+    } catch (error) {
+      notify("Could not open the file picker.", "error", String(error));
+    }
+  };
+
+  const runRestore = async () => {
+    if (!restore || restoring) return;
+    setRestoring(true);
+    try {
+      const result = await restoreDatabase({
+        connectionId: restore.connectionId,
+        database: restore.database,
+        path: restore.path,
+      });
+      notify(
+        result.errors.length === 0
+          ? `Restored ${result.statements} statement(s).`
+          : `Restored ${result.statements} statement(s) before an error.`,
+        result.errors.length === 0 ? "success" : "error",
+        result.errors[0],
+      );
+      setRestore(null);
+      await loadNamespace(restore.connectionId, restore.database, true);
+    } catch (error) {
+      notify("Restore failed.", "error", toIpcError(error).message);
+      setRestore(null);
+    } finally {
+      setRestoring(false);
     }
   };
 
@@ -862,6 +1015,13 @@ export function Sidebar() {
                   {profile.readOnly ? (
                     <span className="mini-badge" title="Read-only profile">
                       RO
+                    </span>
+                  ) : null}
+                  {profile.connectionString
+                    ?.toLowerCase()
+                    .startsWith("mongodb+srv://") ? (
+                    <span className="mini-badge" title="MongoDB SRV connection">
+                      SRV
                     </span>
                   ) : null}
                   <span className="conn-indicator">
@@ -1365,6 +1525,56 @@ export function Sidebar() {
           database={transfer.database}
           table={transfer.table}
           onClose={() => setTransfer(null)}
+        />
+      ) : null}
+
+      {compare ? (
+        <CompareDialog
+          connectionId={compare.connectionId}
+          database={compare.database}
+          table={compare.table}
+          onClose={() => setCompare(null)}
+        />
+      ) : null}
+
+      {schemaCompare ? (
+        <SchemaCompareDialog
+          connectionId={schemaCompare.connectionId}
+          database={schemaCompare.database}
+          onClose={() => setSchemaCompare(null)}
+        />
+      ) : null}
+
+      {jobs ? (
+        <JobsDialog
+          connectionId={jobs.connectionId}
+          database={jobs.database}
+          onClose={() => setJobs(null)}
+        />
+      ) : null}
+
+      {users ? (
+        <UsersDialog
+          connectionId={users.connectionId}
+          database={users.database}
+          onClose={() => setUsers(null)}
+        />
+      ) : null}
+
+      {restore ? (
+        <ConfirmDialog
+          title={`Restore into ${restore.database}?`}
+          tone="danger"
+          confirmLabel={restoring ? "Restoring…" : "Restore"}
+          busy={restoring}
+          message={
+            <>
+              The SQL file <span className="mono">{restore.path}</span> is replayed in order.
+              Existing objects may be dropped by the dump. Restore stops at the first error.
+            </>
+          }
+          onConfirm={() => void runRestore()}
+          onClose={() => setRestore(null)}
         />
       ) : null}
 

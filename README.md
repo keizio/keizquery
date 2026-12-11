@@ -8,11 +8,16 @@ experiment.
 
 - Connection manager with OS-keychain passwords, colours, SSL modes and a
   read-only flag enforced in Rust.
+- Add a connection from a pasted URI (`mysql://`, `mariadb://`, `postgres://`,
+  `mongodb://`, `mongodb+srv://`); the password moves to the keychain and SRV
+  hostnames are resolved by the MongoDB driver.
 - Object tree: databases (PostgreSQL: schemas) → tables, views, collections.
 - SQL editor with schema-aware autocomplete, run-all/selection, history and
   snippets.
 - Data grid: server paging, filters, sort, staged edits, PK-keyed apply, cell
-  viewer for JSON/text/binary, copy as CSV/JSON.
+  viewer for JSON/text/binary. Drag or shift-click a cell range, then right-click
+  to copy as CSV, JSON, INSERT or UPDATE; MongoDB collections get the same
+  actions as JSON/CSV and mongosh insert/update scripts.
 - Table designer: columns, indexes, engine/charset, SQL preview, apply.
 - Import/export: CSV, JSON and SQL.
 - MongoDB: document browser/editor with filter and sort, index create/drop and
@@ -96,6 +101,7 @@ paging, CRUD, DDL create/alter, introspection and the read-only guard.
 ## Security notes
 
 - Passwords live only in the OS keychain; `connections.json` holds no secrets.
+  A pasted connection string is stored with its password removed.
 - The renderer never opens sockets; all database access is in Rust.
 - Identifiers are quoted per dialect and values pass through one escaping
   function (unit-tested); the trade-off is documented in the architecture.
@@ -104,6 +110,11 @@ paging, CRUD, DDL create/alter, introspection and the read-only guard.
 
 ## Known limits
 
-No SSH tunnel, ER canvas, data sync, scheduler, user management, Excel/XML.
-PostgreSQL arrays and MySQL spatial values are shown as marked text. Query
-results are capped at 5000 rows. See [docs/plan.md](docs/plan.md).
+SSH tunneling, data/schema compare, EXPLAIN plan tree, the form-based query
+builder, logical backup/restore, in-app scheduled jobs, user/role management,
+read-only ER diagrams and XLSX/XML transfer are implemented. SSH has no
+ssh-agent or `~/.ssh/config`; scheduled jobs run only while the app is open;
+logical dumps exclude views, routines, triggers, extensions and ownership; data
+compare is same-family and needs a key. PostgreSQL arrays and MySQL spatial
+values are shown as marked text. Query results are capped at 5000 rows. See
+[docs/plan.md](docs/plan.md).

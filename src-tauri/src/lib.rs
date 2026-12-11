@@ -1,17 +1,26 @@
+mod backup;
+mod cancel;
+mod compare;
+mod connstr;
+mod copyfmt;
 mod datatransfer;
 mod db;
 mod ddl;
+mod er;
 mod error;
 mod mongo;
 mod profiles;
 mod query;
+mod scheduler;
 mod schema;
 #[cfg(test)]
 mod smoke;
+mod ssh;
 mod state;
 mod terminal;
 mod transfer;
 mod types;
+mod users;
 
 use std::collections::BTreeMap;
 
@@ -40,41 +49,115 @@ fn save_connection(
     state: State<'_, AppState>,
     input: ConnectionInput,
 ) -> AppResult<ConnectionProfile> {
-    let password = input.password.clone();
+    let ssh_password = input
+        .ssh_password
+        .clone()
+        .filter(|password| !password.is_empty());
+    let ssh_passphrase = input
+        .ssh_key_passphrase
+        .clone()
+        .filter(|passphrase| !passphrase.is_empty());
+    let (input, uri_password) = connstr::normalize_input(input)?;
     let mut profile = new_profile(input);
     if let Some(existing) = state.profiles.get(&profile.id) {
         profile.created_at = existing.created_at;
         if profile.database.is_none() {
             profile.database = existing.database;
         }
+        if profile.ssh.is_none() {
+            profile.ssh = existing.ssh;
+        }
+    }
+    if let Some(password) = ssh_password.as_deref() {
+        profiles::set_ssh_password(&profile.id, password)?;
+    }
+    if let Some(passphrase) = ssh_passphrase.as_deref() {
+        profiles::set_ssh_passphrase(&profile.id, passphrase)?;
     }
     state
         .profiles
-        .upsert(profile, password.as_deref())
+        .upsert(profile, uri_password.as_deref())
         .map_err(|e| e)
 }
 
 #[tauri::command]
 async fn delete_connection(state: State<'_, AppState>, id: String) -> AppResult<()> {
+    ssh::close_tunnel(&state, &id).await;
     db::drop_pool(&state, &id).await;
     state.profiles.remove(&id)
 }
 
 #[tauri::command]
-async fn test_connection(
-    state: State<'_, AppState>,
-    input: ConnectionInput,
-) -> AppResult<ConnectionInfo> {
+async fn test_connection(input: ConnectionInput) -> AppResult<ConnectionInfo> {
+    let ssh_password = input.ssh_password.clone().filter(|value| !value.is_empty());
+    let ssh_passphrase = input
+        .ssh_key_passphrase
+        .clone()
+        .filter(|value| !value.is_empty());
     let existing_id = input.id.clone();
-    let password = match input.password.clone() {
-        Some(pw) if !pw.is_empty() => Some(pw),
-        _ => match existing_id.as_deref() {
+    let (input, uri_password) = connstr::normalize_input(input)?;
+    let password = match uri_password {
+        Some(pw) => Some(pw),
+        None => match existing_id.as_deref() {
             Some(id) => crate::profiles::password_async(id).await,
             None => None,
         },
     };
     let profile = new_profile(input);
-    db::test_profile(&profile, password.as_deref()).await
+    if let Some(ssh) = profile.ssh.as_ref().filter(|ssh| ssh.enabled) {
+        let _ = ssh;
+        let ssh_password = match ssh_password {
+            Some(value) => Some(value),
+            None => match existing_id.as_deref() {
+                Some(id) => crate::profiles::ssh_password_async(id).await,
+                None => None,
+            },
+        };
+        let passphrase = match ssh_passphrase {
+            Some(value) => Some(value),
+            None => match existing_id.as_deref() {
+                Some(id) => crate::profiles::ssh_passphrase_async(id).await,
+                None => None,
+            },
+        };
+        let tunnel = ssh::open_tunnel(&profile, ssh_password.as_deref(), passphrase.as_deref()).await?;
+        let kind = db::build_pool_at(&profile, password.as_deref(), "127.0.0.1", tunnel.local_port).await?;
+        let info = db::describe(&kind, profile.dialect).await;
+        let _ = tunnel
+            .handle
+            .disconnect(russh::Disconnect::ByApplication, "test complete", "")
+            .await;
+        info
+    } else {
+        db::test_profile(&profile, password.as_deref()).await
+    }
+}
+
+#[tauri::command]
+async fn probe_ssh_host_key(input: ConnectionInput) -> AppResult<SshHostKeyInfo> {
+    let ssh_password = input.ssh_password.clone().filter(|value| !value.is_empty());
+    let ssh_passphrase = input
+        .ssh_key_passphrase
+        .clone()
+        .filter(|value| !value.is_empty());
+    let existing_id = input.id.clone();
+    let (input, _) = connstr::normalize_input(input)?;
+    let profile = new_profile(input);
+    let ssh_password = match ssh_password {
+        Some(value) => Some(value),
+        None => match existing_id.as_deref() {
+            Some(id) => crate::profiles::ssh_password_async(id).await,
+            None => None,
+        },
+    };
+    let passphrase = match ssh_passphrase {
+        Some(value) => Some(value),
+        None => match existing_id.as_deref() {
+            Some(id) => crate::profiles::ssh_passphrase_async(id).await,
+            None => None,
+        },
+    };
+    ssh::probe_host_key(&profile, ssh_password.as_deref(), passphrase.as_deref()).await
 }
 
 #[tauri::command]
@@ -87,6 +170,7 @@ async fn connect_connection(
 
 #[tauri::command]
 async fn disconnect_connection(state: State<'_, AppState>, id: String) -> AppResult<()> {
+    ssh::close_tunnel(&state, &id).await;
     db::drop_pool(&state, &id).await;
     Ok(())
 }
@@ -134,8 +218,9 @@ async fn execute_query(
     database: String,
     sql: String,
     limit: Option<u32>,
+    query_id: Option<String>,
 ) -> AppResult<QueryResult> {
-    query::execute(&state, &id, &database, &sql, limit).await
+    query::execute_with_cancel(&state, &id, &database, &sql, limit, query_id.as_deref()).await
 }
 
 #[tauri::command]
@@ -195,6 +280,7 @@ pub fn run() {
                 Box::<dyn std::error::Error>::from(std::io::Error::other(e.message))
             })?;
             app.manage(state);
+            scheduler::spawn(app.handle());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -203,6 +289,7 @@ pub fn run() {
             save_connection,
             delete_connection,
             test_connection,
+            probe_ssh_host_key,
             connect_connection,
             disconnect_connection,
             list_databases,
@@ -216,11 +303,32 @@ pub fn run() {
             insert_row,
             update_row,
             delete_row,
+            cancel::cancel_query,
+            cancel::terminate_query,
+            compare::compare_table,
+            compare::compare_schema,
+            compare::apply_diff,
+            backup::backup_database,
+            backup::restore_database,
+            scheduler::list_jobs,
+            scheduler::save_job,
+            scheduler::delete_job,
+            scheduler::run_job_now,
+            scheduler::list_job_runs,
+            users::list_db_users,
+            users::create_db_user,
+            users::drop_db_user,
+            users::list_grants,
+            users::grant_privilege,
+            users::revoke_privilege,
+            er::get_schema_graph,
             ddl::preview_table_design,
             ddl::apply_table_design,
             datatransfer::transfer_table,
             transfer::export_data,
             transfer::import_data,
+            copyfmt::copy_sql,
+            copyfmt::mongo_copy,
             mongo::mongo_find,
             mongo::mongo_insert,
             mongo::mongo_update,

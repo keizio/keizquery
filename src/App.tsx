@@ -18,6 +18,7 @@ import { QueryTab } from "./components/query/QueryTab";
 import { DataTab } from "./components/data/DataTab";
 import { DesignerTab } from "./components/designer/DesignerTab";
 import { MongoTab } from "./components/mongo/MongoTab";
+import { ErTab } from "./components/er/ErTab";
 import { TerminalDrawer } from "./components/terminal/TerminalDrawer";
 import { StatusBar } from "./components/shell/StatusBar";
 import { CommandPalette } from "./components/palette/CommandPalette";
@@ -208,6 +209,7 @@ function App() {
                     {tab.kind === "table-data" ? <DataTab tab={tab} /> : null}
                     {tab.kind === "designer" ? <DesignerTab tab={tab} /> : null}
                     {tab.kind === "mongo-collection" ? <MongoTab tab={tab} /> : null}
+                    {tab.kind === "er-diagram" ? <ErTab tab={tab} /> : null}
                   </ErrorBoundary>
                 </div>
               ))

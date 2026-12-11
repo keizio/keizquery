@@ -29,6 +29,76 @@ Time box: one session. This is a prototype, not a production release.
   `alpha 3` with "2 ms · 1 statement".
 - Dialogs, tab close, context menus and import/export were not all exercised.
 
+## Increment: grid selection and copy actions (30 Nov)
+
+- Table data and MongoDB collection grids now support a rectangular selection:
+  click or drag cells, shift-click to extend, click a row number for the whole
+  row, right-click a column header to select that column, click `#` or press
+  `⌘A` for all cells. `⌘C` copies the selection as tab-separated text.
+- The right-click menu offers Copy cell/cells, Copy as CSV, Copy as JSON,
+  Copy as INSERT and Copy as UPDATE. CSV, JSON and tab-separated text are
+  rendered in the webview; INSERT and UPDATE use the contract's `copy_sql` and
+  `mongo_copy` commands, so Rust applies the same identifier quoting and value
+  escaping as queries and exports. UPDATE needs a primary key and is disabled
+  when the table has none; MongoDB UPDATE sends the whole selected documents to
+  `replaceOne`, and INSERT sends the selected fields.
+- Selection is cleared when the page, filters, sort or row set changes, so a
+  copied range never refers to stale row numbers. Selection covers the rows on
+  the current page; use Export for the whole table.
+
+Verification:
+
+```bash
+pnpm exec tsc --noEmit        # clean
+pnpm build                    # exit 0
+cd src-tauri && cargo test --lib
+# 44 passed, 0 failed, 9 ignored (copyfmt tests included)
+```
+
+- Not checked: clicking the new menu in the packaged app. A macOS keychain
+  prompt blocked the dev app from connecting with the saved profiles, so the
+  grid could not be opened for a click-through. The build and TypeScript checks
+  pass, and the menu uses the existing `ContextMenu` component.
+
+## Increment: connection strings and MongoDB SRV (30 Nov)
+
+- `ConnectionInput` gains an optional `connectionString`; Rust (`connstr.rs`)
+  parses the scheme, user, host, port and database, moves a URI password to the
+  keychain, and stores the sanitized URI (query parameters kept).
+- Supported schemes: `mysql`, `mariadb`, `postgres`/`postgresql`, `mongodb`,
+  `mongodb+srv`. `mongodb+srv` is passed through to the MongoDB driver, which
+  resolves the DNS SRV/TXT records; an explicit port is rejected.
+- The connection dialog has a Fields / Connection string switch, a live preview
+  of the parsed host, user, database and SSL mode, and validates before invoking
+  IPC. Existing profiles that came from a URI reopen in URI mode; SRV profiles
+  cannot be switched back to single-host fields.
+- Passwords in a URI never reach `connections.json`; the profile keeps the URI
+  with the userinfo password removed.
+
+Verification run on 30 Nov:
+
+```bash
+cd src-tauri && cargo test --lib
+# 38 passed, 0 failed, 9 ignored
+
+cd src-tauri && cargo test --lib db::live_connstr -- --ignored --nocapture
+# 1 passed: mysql://, mariadb://, postgres://, mongodb:// against the local
+# containers below, each opened through build_pool and reported a version.
+
+pnpm build
+# exit 0 (tsc + vite); one >500 kB chunk warning
+```
+
+- Parser tests cover MySQL/MariaDB default ports, PostgreSQL `sslmode`,
+  MongoDB `tls` and IPv6, `mongodb+srv` without a port, percent-encoded
+  passwords, `with_password` round-trips, invalid schemes/hosts/ports and
+  multi-host URIs.
+- Verified live against a MongoDB Atlas SRV cluster: pasting a
+  `mongodb+srv://user:password@cluster/...` URI in the desktop dialog, testing,
+  and saving connected and listed the cluster's databases. `connections.json`
+  contained the same URI with the password removed (`...://user@cluster/...`),
+  and the password was read back from the keychain for the connection.
+
 ## Increment: database management parity (28 Nov)
 
 - New Rust commands `create_database` / `drop_database` for SQL connections and

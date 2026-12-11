@@ -9,6 +9,8 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use calamine::{open_workbook_auto, Reader};
+use rust_xlsxwriter::Workbook;
 use tauri::State;
 
 use crate::db;
@@ -78,11 +80,11 @@ fn delimiter_byte(raw: &str) -> AppResult<u8> {
 }
 
 fn check_format(format: &str) -> AppResult<()> {
-    if matches!(format, "csv" | "json" | "sql") {
+    if matches!(format, "csv" | "json" | "sql" | "xlsx" | "xml") {
         Ok(())
     } else {
         Err(AppError::validation(format!(
-            "Unsupported format: {format}. Use csv, json or sql."
+            "Unsupported format: {format}. Use csv, json, sql, xlsx or xml."
         )))
     }
 }
@@ -294,6 +296,218 @@ fn render_sql(
     Ok(sql)
 }
 
+fn render_xlsx(headers: &[String], rows: &[Vec<Cell>]) -> AppResult<Vec<u8>> {
+    let mut workbook = Workbook::new();
+    let sheet = workbook.add_worksheet();
+    for (column, name) in headers.iter().enumerate() {
+        sheet
+            .write_string(0, column as u16, name.clone())
+            .map_err(|err| AppError::new("io", format!("XLSX: {err}")))?;
+    }
+    for (row_index, row) in rows.iter().enumerate() {
+        for (column, cell) in row.iter().enumerate() {
+            let target_row = (row_index + 1) as u32;
+            let target_column = column as u16;
+            match cell {
+                Cell::Null => {}
+                Cell::Int { v } | Cell::Dec { v } => {
+                    sheet
+                        .write_string(target_row, target_column, v.clone())
+                        .map_err(|err| AppError::new("io", format!("XLSX: {err}")))?;
+                }
+                Cell::Float { v } => {
+                    sheet
+                        .write_number(target_row, target_column, *v)
+                        .map_err(|err| AppError::new("io", format!("XLSX: {err}")))?;
+                }
+                Cell::Bool { v } => {
+                    sheet
+                        .write_boolean(target_row, target_column, *v)
+                        .map_err(|err| AppError::new("io", format!("XLSX: {err}")))?;
+                }
+                _ => {
+                    sheet
+                        .write_string(target_row, target_column, cell_text(cell))
+                        .map_err(|err| AppError::new("io", format!("XLSX: {err}")))?;
+                }
+            }
+        }
+    }
+    workbook
+        .save_to_buffer()
+        .map_err(|err| AppError::new("io", format!("XLSX: {err}")))
+}
+
+fn xml_escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+fn render_xml(headers: &[String], rows: &[Vec<Cell>]) -> AppResult<Vec<u8>> {
+    let mut out = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<keizquery>\n");
+    for row in rows {
+        out.push_str("  <row>\n");
+        for (index, name) in headers.iter().enumerate() {
+            let cell = row.get(index).unwrap_or(&Cell::Null);
+            if cell.is_null() {
+                out.push_str(&format!(
+                    "    <col name=\"{}\" null=\"true\"/>\n",
+                    xml_escape(name)
+                ));
+            } else {
+                out.push_str(&format!(
+                    "    <col name=\"{}\">{}</col>\n",
+                    xml_escape(name),
+                    xml_escape(&cell_text(cell))
+                ));
+            }
+        }
+        out.push_str("  </row>\n");
+    }
+    out.push_str("</keizquery>\n");
+    Ok(out.into_bytes())
+}
+
+fn read_xlsx_rows(path: &Path) -> AppResult<(Vec<String>, Vec<Vec<String>>)> {
+    let mut workbook = open_workbook_auto(path)
+        .map_err(|err| AppError::validation(format!("Could not open the workbook: {err}")))?;
+    let range = workbook
+        .worksheet_range_at(0)
+        .ok_or_else(|| AppError::validation("The workbook has no worksheet."))?
+        .map_err(|err| AppError::validation(format!("Could not read the worksheet: {err}")))?;
+    let mut rows: Vec<Vec<String>> = range
+        .rows()
+        .map(|row| {
+            row.iter()
+                .map(|data| match data {
+                    calamine::Data::Empty => String::new(),
+                    other => other.to_string(),
+                })
+                .collect()
+        })
+        .collect();
+    if rows.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let headers = rows.remove(0);
+    Ok((headers, rows))
+}
+
+fn xml_entity(name: &str) -> Option<char> {
+    match name {
+        "amp" => Some('&'),
+        "lt" => Some('<'),
+        "gt" => Some('>'),
+        "quot" => Some('"'),
+        "apos" => Some('\''),
+        _ if name.starts_with("#x") || name.starts_with("#X") => {
+            u32::from_str_radix(&name[2..], 16).ok().and_then(char::from_u32)
+        }
+        _ if name.starts_with('#') => name[1..].parse::<u32>().ok().and_then(char::from_u32),
+        _ => None,
+    }
+}
+
+fn read_xml_rows(path: &Path) -> AppResult<(Vec<String>, Vec<Vec<String>>)> {
+    use quick_xml::events::Event;
+    let raw = fs::read_to_string(path)?;
+    let mut reader = quick_xml::Reader::from_str(&raw);
+    let mut headers: Vec<String> = Vec::new();
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut current: Option<BTreeMap<String, String>> = None;
+    let mut column_name: Option<String> = None;
+    let mut column_value = String::new();
+    let mut column_null = false;
+    loop {
+        match reader
+            .read_event()
+            .map_err(|err| AppError::validation(format!("Invalid XML: {err}")))?
+        {
+            Event::Start(event) => match event.name().as_ref() {
+                "row" => current = Some(BTreeMap::new()),
+                "col" => {
+                    column_null = false;
+                    column_name = None;
+                    for attribute in event.attributes().with_checks(false) {
+                        let attribute = attribute.map_err(|err| {
+                            AppError::validation(format!("Invalid XML attribute: {err}"))
+                        })?;
+                        if attribute.key.as_ref() == "name" {
+                            column_name = Some(attribute.value.to_string());
+                        } else if attribute.key.as_ref() == "null"
+                            && attribute.value.eq_ignore_ascii_case("true")
+                        {
+                            column_null = true;
+                        }
+                    }
+                    column_value.clear();
+                }
+                _ => {}
+            },
+            Event::Empty(event) if event.name().as_ref() == "col" => {
+                let mut name = String::new();
+                for attribute in event.attributes().with_checks(false) {
+                    let attribute = attribute.map_err(|err| {
+                        AppError::validation(format!("Invalid XML attribute: {err}"))
+                    })?;
+                    if attribute.key.as_ref() == "name" {
+                        name = attribute.value.to_string();
+                    }
+                }
+                if let Some(row) = current.as_mut() {
+                    row.insert(name.clone(), String::new());
+                    if !headers.contains(&name) {
+                        headers.push(name);
+                    }
+                }
+            }
+            Event::Text(text) => {
+                column_value.push_str(&text.xml_content(quick_xml::XmlVersion::Implicit1_0));
+            }
+            Event::GeneralRef(entity) => {
+                if let Some(value) = xml_entity(entity.as_ref()) {
+                    column_value.push(value);
+                }
+            }
+            Event::End(event) if event.name().as_ref() == "col" => {
+                let name = column_name.take().unwrap_or_default();
+                if let Some(row) = current.as_mut() {
+                    row.insert(
+                        name.clone(),
+                        if column_null {
+                            String::new()
+                        } else {
+                            column_value.clone()
+                        },
+                    );
+                    if !headers.contains(&name) {
+                        headers.push(name);
+                    }
+                }
+                column_value.clear();
+                column_null = false;
+            }
+            Event::End(event) if event.name().as_ref() == "row" => {
+                if let Some(row) = current.take() {
+                    rows.push(
+                        headers
+                            .iter()
+                            .map(|name| row.get(name).cloned().unwrap_or_default())
+                            .collect(),
+                    );
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    Ok((headers, rows))
+}
+
 fn write_atomic(path: &Path, bytes: &[u8]) -> AppResult<()> {
     let tmp = tmp_path(path);
     if let Err(err) = fs::write(&tmp, bytes) {
@@ -401,6 +615,8 @@ pub async fn export(state: &AppState, request: ExportRequest) -> AppResult<Expor
             request.include_header,
         )?,
         "json" => render_json(&headers, &rows)?,
+        "xlsx" => render_xlsx(&headers, &rows)?,
+        "xml" => render_xml(&headers, &rows)?,
         "sql" => render_sql(
             profile.dialect,
             &request.database,
@@ -717,6 +933,37 @@ pub async fn import(state: &AppState, request: ImportRequest) -> AppResult<Impor
             };
             for (i, row) in rows.iter().enumerate() {
                 let values = map_csv_row(header_slice, row, &target);
+                if values.is_empty() {
+                    result.skipped += 1;
+                } else {
+                    mapped.push((i + 1, values));
+                }
+            }
+            target
+        }
+        "xlsx" | "xml" => {
+            let (headers, rows) = if request.format == "xlsx" {
+                read_xlsx_rows(&path)?
+            } else {
+                read_xml_rows(&path)?
+            };
+            let target: Vec<String> = match (&existing, request.create_table) {
+                (Some(schema), _) => schema.columns.iter().map(|c| c.name.clone()).collect(),
+                (None, true) => {
+                    let design = infer_design(&request.table, &headers, &rows)?;
+                    create_table(state, &profile, &request.database, &design).await?;
+                    result.created_table = true;
+                    design.columns.iter().map(|c| c.name.clone()).collect()
+                }
+                (None, false) => {
+                    return Err(AppError::not_found(format!(
+                        "Table {} does not exist. Enable create table or pick another.",
+                        request.table
+                    )))
+                }
+            };
+            for (i, row) in rows.iter().enumerate() {
+                let values = map_csv_row(Some(&headers), row, &target);
                 if values.is_empty() {
                     result.skipped += 1;
                 } else {

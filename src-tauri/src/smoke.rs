@@ -34,6 +34,8 @@ async fn state_with(
         color: None,
         read_only: false,
         created_at: chrono::Utc::now().to_rfc3339(),
+        connection_string: None,
+        ssh: None,
     };
     state.profiles.upsert(profile.clone(), None).expect("profile");
 
@@ -632,6 +634,8 @@ async fn add_profile(
         color: None,
         read_only: false,
         created_at: chrono::Utc::now().to_rfc3339(),
+        connection_string: None,
+        ssh: None,
     };
     state.profiles.upsert(profile.clone(), None).expect("second profile");
     let kind = db::build_pool(&profile, password).await.expect("second pool");

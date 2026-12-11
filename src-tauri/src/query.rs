@@ -482,6 +482,17 @@ pub async fn execute(
     sql: &str,
     limit: Option<u32>,
 ) -> AppResult<QueryResult> {
+    execute_with_cancel(state, connection_id, database, sql, limit, None).await
+}
+
+pub async fn execute_with_cancel(
+    state: &AppState,
+    connection_id: &str,
+    database: &str,
+    sql: &str,
+    limit: Option<u32>,
+    query_id: Option<&str>,
+) -> AppResult<QueryResult> {
     let profile = db::profile(state, connection_id)?;
     if !profile.dialect.is_sql() {
         return Err(AppError::unsupported(
@@ -497,15 +508,79 @@ pub async fn execute(
             ensure_writable(&profile)?;
         }
     }
+    let _ = database;
     let kind = db::pool_for(state, connection_id).await?;
     let cap = limit.unwrap_or(500).clamp(1, 5000) as usize;
     let started = Instant::now();
-    let mut notices = Vec::new();
-    let mut last = QueryResult::empty();
     let total = statements.len();
 
+    let result = match &kind {
+        PoolKind::MySql(pool) => {
+            let mut conn = pool.acquire().await?;
+            let connection_server_id: u64 = sqlx::query_scalar("SELECT CONNECTION_ID()")
+                .fetch_one(&mut *conn)
+                .await?;
+            crate::cancel::register(
+                state,
+                query_id,
+                connection_id,
+                crate::cancel::BackendRef::MySql(connection_server_id),
+            );
+            run_script_mysql(state, query_id, &mut conn, &statements, cap, total, started).await
+        }
+        PoolKind::Pg(pool) => {
+            let mut conn = pool.acquire().await?;
+            let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(&mut *conn)
+                .await?;
+            crate::cancel::register(
+                state,
+                query_id,
+                connection_id,
+                crate::cancel::BackendRef::Postgres(pid),
+            );
+            run_script_pg(state, query_id, &mut conn, &statements, cap, total, started).await
+        }
+        PoolKind::Mongo(_) => Err(AppError::unsupported(
+            "SQL queries are not available for MongoDB connections.",
+        )),
+    };
+    crate::cancel::remove(state, query_id);
+    result
+}
+
+fn cancelled() -> AppError {
+    AppError::new("cancelled", "Query cancelled.")
+}
+
+fn finish(
+    mut last: QueryResult,
+    notices: Vec<String>,
+    total: usize,
+    started: Instant,
+) -> QueryResult {
+    last.statements = total;
+    last.duration_ms = started.elapsed().as_millis() as u64;
+    last.notices.extend(notices);
+    last
+}
+
+async fn run_script_mysql(
+    state: &AppState,
+    query_id: Option<&str>,
+    conn: &mut sqlx::MySqlConnection,
+    statements: &[String],
+    cap: usize,
+    total: usize,
+    started: Instant,
+) -> AppResult<QueryResult> {
+    let mut notices = Vec::new();
+    let mut last = QueryResult::empty();
     for (i, st) in statements.iter().enumerate() {
-        let one = run_statement(&kind, profile.dialect, database, st, cap).await?;
+        if crate::cancel::is_cancelled(state, query_id) {
+            return Err(cancelled());
+        }
+        let one = run_mysql(conn, st, cap).await?;
         if total > 1 {
             notices.push(format!(
                 "{}: {} row(s), {} affected",
@@ -522,109 +597,142 @@ pub async fn execute(
         }
         last = one;
     }
-
-    last.statements = total;
-    last.duration_ms = started.elapsed().as_millis() as u64;
-    last.notices.extend(notices);
-    Ok(last)
+    Ok(finish(last, notices, total, started))
 }
 
-async fn run_statement(
-    kind: &PoolKind,
-    _dialect: Dialect,
-    database: &str,
+async fn run_script_pg(
+    state: &AppState,
+    query_id: Option<&str>,
+    conn: &mut sqlx::PgConnection,
+    statements: &[String],
+    cap: usize,
+    total: usize,
+    started: Instant,
+) -> AppResult<QueryResult> {
+    let mut notices = Vec::new();
+    let mut last = QueryResult::empty();
+    for (i, st) in statements.iter().enumerate() {
+        if crate::cancel::is_cancelled(state, query_id) {
+            return Err(cancelled());
+        }
+        let one = run_pg(conn, st, cap).await?;
+        if total > 1 {
+            notices.push(format!(
+                "{}: {} row(s), {} affected",
+                i + 1,
+                one.row_count,
+                one.affected_rows
+            ));
+        }
+        if one.row_count > cap {
+            notices.push(format!(
+                "Showing the first {cap} of {} row(s).",
+                one.row_count
+            ));
+        }
+        last = one;
+    }
+    Ok(finish(last, notices, total, started))
+}
+
+async fn run_mysql(
+    conn: &mut sqlx::MySqlConnection,
     sql: &str,
     cap: usize,
 ) -> AppResult<QueryResult> {
     let started = Instant::now();
-    match kind {
-        PoolKind::MySql(pool) => {
-            if is_select_like(sql) {
-                let rows = sqlx::query(sql).fetch_all(pool).await?;
-                let columns = columns_mysql(&rows);
-                let mut data: Vec<Vec<Cell>> = rows
-                    .iter()
-                    .map(|r| (0..r.columns().len()).map(|i| decode_mysql(r, i)).collect())
-                    .collect();
-                let fetched = data.len();
-                if data.len() > cap {
-                    data.truncate(cap);
-                }
-                Ok(QueryResult {
-                    columns,
-                    row_count: fetched,
-                    rows: data,
-                    affected_rows: 0,
-                    last_insert_id: None,
-                    duration_ms: started.elapsed().as_millis() as u64,
-                    statements: 1,
-                    notices: vec![],
-                })
-            } else {
-                let res = sqlx::query(sql).execute(pool).await?;
-                Ok(QueryResult {
-                    columns: vec![],
-                    rows: vec![],
-                    row_count: 0,
-                    affected_rows: res.rows_affected(),
-                    last_insert_id: if res.last_insert_id() > 0 {
-                        Some(res.last_insert_id().to_string())
-                    } else {
-                        None
-                    },
-                    duration_ms: started.elapsed().as_millis() as u64,
-                    statements: 1,
-                    notices: vec![],
-                })
-            }
+    let mut result = if is_select_like(sql) {
+        let rows = sqlx::query(sql).fetch_all(&mut *conn).await?;
+        let columns = columns_mysql(&rows);
+        let mut data: Vec<Vec<Cell>> = rows
+            .iter()
+            .map(|r| (0..r.columns().len()).map(|i| decode_mysql(r, i)).collect())
+            .collect();
+        let fetched = data.len();
+        if data.len() > cap {
+            data.truncate(cap);
         }
-        PoolKind::Pg(pool) => {
-            if is_select_like(sql) {
-                let rows = sqlx::query(sql).fetch_all(pool).await?;
-                let columns = columns_pg(&rows);
-                let mut data: Vec<Vec<Cell>> = rows
-                    .iter()
-                    .map(|r| (0..r.columns().len()).map(|i| decode_pg(r, i)).collect())
-                    .collect();
-                let fetched = data.len();
-                if data.len() > cap {
-                    data.truncate(cap);
-                }
-                Ok(QueryResult {
-                    columns,
-                    row_count: fetched,
-                    rows: data,
-                    affected_rows: 0,
-                    last_insert_id: None,
-                    duration_ms: started.elapsed().as_millis() as u64,
-                    statements: 1,
-                    notices: vec![],
-                })
-            } else {
-                let res = sqlx::query(sql).execute(pool).await?;
-                Ok(QueryResult {
-                    columns: vec![],
-                    rows: vec![],
-                    row_count: 0,
-                    affected_rows: res.rows_affected(),
-                    last_insert_id: None,
-                    duration_ms: started.elapsed().as_millis() as u64,
-                    statements: 1,
-                    notices: vec![],
-                })
-            }
+        QueryResult {
+            columns,
+            row_count: fetched,
+            rows: data,
+            affected_rows: 0,
+            last_insert_id: None,
+            duration_ms: started.elapsed().as_millis() as u64,
+            statements: 1,
+            notices: vec![],
         }
-        PoolKind::Mongo(_) => Err(AppError::unsupported(
-            "SQL queries are not available for MongoDB connections.",
-        )),
+    } else {
+        let res = sqlx::query(sql).execute(&mut *conn).await?;
+        QueryResult {
+            columns: vec![],
+            rows: vec![],
+            row_count: 0,
+            affected_rows: res.rows_affected(),
+            last_insert_id: if res.last_insert_id() > 0 {
+                Some(res.last_insert_id().to_string())
+            } else {
+                None
+            },
+            duration_ms: started.elapsed().as_millis() as u64,
+            statements: 1,
+            notices: vec![],
+        }
+    };
+    if result.rows.len() == HARD_ROW_CAP {
+        result
+            .notices
+            .push(format!("Result capped at {HARD_ROW_CAP} rows."));
     }
-    .map(|mut r| {
-        let _ = database;
-        if r.rows.len() == HARD_ROW_CAP {
-            r.notices.push(format!("Result capped at {HARD_ROW_CAP} rows."));
+    Ok(result)
+}
+
+async fn run_pg(
+    conn: &mut sqlx::PgConnection,
+    sql: &str,
+    cap: usize,
+) -> AppResult<QueryResult> {
+    let started = Instant::now();
+    let mut result = if is_select_like(sql) {
+        let rows = sqlx::query(sql).fetch_all(&mut *conn).await?;
+        let columns = columns_pg(&rows);
+        let mut data: Vec<Vec<Cell>> = rows
+            .iter()
+            .map(|r| (0..r.columns().len()).map(|i| decode_pg(r, i)).collect())
+            .collect();
+        let fetched = data.len();
+        if data.len() > cap {
+            data.truncate(cap);
         }
-        r
-    })
+        QueryResult {
+            columns,
+            row_count: fetched,
+            rows: data,
+            affected_rows: 0,
+            last_insert_id: None,
+            duration_ms: started.elapsed().as_millis() as u64,
+            statements: 1,
+            notices: vec![],
+        }
+    } else {
+        let res = sqlx::query(sql).execute(&mut *conn).await?;
+        QueryResult {
+            columns: vec![],
+            rows: vec![],
+            row_count: 0,
+            affected_rows: res.rows_affected(),
+            last_insert_id: None,
+            duration_ms: started.elapsed().as_millis() as u64,
+            statements: 1,
+            notices: vec![],
+        }
+    };
+    if result.rows.len() == HARD_ROW_CAP {
+        result
+            .notices
+            .push(format!("Result capped at {HARD_ROW_CAP} rows."));
+    }
+    Ok(result)
 }
 
 // --------------------------------------------------------------- table access

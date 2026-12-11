@@ -25,6 +25,8 @@ const FILTERS: Record<TransferFormat, { name: string; extensions: string[] }[]> 
   csv: [{ name: "CSV", extensions: ["csv", "txt"] }],
   json: [{ name: "JSON", extensions: ["json"] }],
   sql: [{ name: "SQL script", extensions: ["sql"] }],
+  xlsx: [{ name: "Excel workbook", extensions: ["xlsx"] }],
+  xml: [{ name: "XML", extensions: ["xml"] }],
 };
 
 export function ImportDialog({ connectionId, database, table, onClose }: Props) {
@@ -152,6 +154,8 @@ export function ImportDialog({ connectionId, database, table, onClose }: Props) 
               <option value="csv">CSV</option>
               <option value="json">JSON</option>
               <option value="sql">SQL script</option>
+              <option value="xlsx">Excel workbook</option>
+              <option value="xml">XML</option>
             </select>
           </label>
 

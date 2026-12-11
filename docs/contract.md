@@ -36,6 +36,8 @@ export interface ConnectionProfile {
   ssl: SslMode;
   color: string | null;
   readOnly: boolean;
+  /** Sanitised URI, password removed; present when created from a connection string. */
+  connectionString?: string | null;
   createdAt: string; // ISO-8601
 }
 
@@ -51,6 +53,8 @@ export interface ConnectionInput {
   ssl?: SslMode;
   color?: string | null;
   readOnly?: boolean;
+  /** Raw URI on input; Rust strips the password before saving. */
+  connectionString?: string | null;
 }
 
 export interface ConnectionInfo {
@@ -219,6 +223,28 @@ export interface ImportResult {
   createdTable: boolean;
 }
 
+export type CopyMode = "insert" | "update";
+
+export interface CopySqlRequest {
+  connectionId: string;
+  database: string;
+  table: string;
+  mode: CopyMode;
+  columns: string[];
+  rows: Cell[][];
+  keys?: string[];             // primary-key columns, needed for update
+}
+
+export interface MongoCopyRequest {
+  connectionId: string;
+  database: string;
+  collection: string;
+  mode: CopyMode;
+  docs: unknown[];             // relaxed extended JSON
+}
+
+export interface CopyTextResult { text: string; rows: number; }
+
 export interface MongoFindRequest {
   connectionId: string;
   database: string;
@@ -258,6 +284,20 @@ export interface TerminalOptions {
 
 export interface AppInfo { version: string; platform: string; }
 ```
+
+## Connection strings
+
+`save_connection` and `test_connection` accept an optional `connectionString`
+in `ConnectionInput`. Supported schemes: `mysql://`, `mariadb://`,
+`postgres://` / `postgresql://`, `mongodb://`, `mongodb+srv://`.
+
+Rust parses it before creating the profile: the scheme selects the dialect,
+user/host/port/database fill the profile fields, and SSL is taken from
+`sslmode`/`ssl-mode` or Mongo `tls`/`ssl`. A password in the URI is moved to the
+OS keychain; the profile stores the URI with the password removed and all query
+parameters kept. `mongodb+srv://` is passed to the MongoDB driver, which resolves
+the DNS SRV/TXT records; an explicit port is rejected. Multi-host
+`mongodb://host1,host2` URIs are not supported by the single-host profile model.
 
 ## Commands
 
@@ -329,6 +369,20 @@ statements; SQL import executes a `.sql` script.
 CSV/JSON import is batched (500 rows) and parameterized. `createTable` is only
 honoured for CSV/JSON with `table` not yet existing.
 
+### Clipboard
+
+| Command | Args | Returns |
+|---|---|---|
+| `copy_sql` | `request: CopySqlRequest` | `CopyTextResult` |
+| `mongo_copy` | `request: MongoCopyRequest` | `CopyTextResult` |
+
+`copy_sql` renders `INSERT` (one multi-row statement) or one `UPDATE` per row
+using the dialect's identifier quoting and the same value escaper as queries
+and exports. `update` needs `keys` and at least one non-key column.
+`mongo_copy` renders `insertOne` / `insertMany` / `replaceOne` mongosh snippets
+wrapped in `EJSON.parse`, so ObjectId, dates and binary values round-trip.
+JSON and CSV copy stay in the webview.
+
 ### MongoDB
 
 | Command | Args | Returns |
@@ -367,3 +421,40 @@ password is never placed on a command line.
 - **Backend & DBA** — `src-tauri/src/{mongo,transfer}.rs` only.
 - **Frontend & UI/UX** — everything under `src/` (create `src/lib/ipc.ts` with
   the types above verbatim, plus thin `invoke` wrappers).
+
+### SSH tunnel (additive)
+
+`ConnectionProfile.ssh?: SshConfig | null` and
+`ConnectionInput.ssh/sshPassword/sshKeyPassphrase`. The password and key
+passphrase are write-only input fields stored in the OS keychain under separate
+accounts; `connections.json` never contains them.
+
+```ts
+interface SshConfig {
+  enabled: boolean; host: string; port: number; username: string;
+  auth: "password" | "key"; keyPath?: string | null;
+  remoteHost?: string | null; remotePort?: number | null;
+  hostKeyFingerprint?: string | null;
+}
+```
+
+| Command | Args | Returns |
+|---|---|---|
+| `probe_ssh_host_key` | `input: ConnectionInput` | `{ fingerprint, algorithm }` |
+| `cancel_query` | `queryId` | `{ requested: boolean }` |
+| `terminate_query` | `queryId` | `{ requested: boolean }` |
+| `compare_table` | `request: CompareTableRequest` | `RowDiffPreview` |
+| `compare_schema` | `request: SchemaDiffRequest` | `SchemaDiffPreview` |
+| `apply_diff` | `diffId` | `DiffApplyResult` |
+| `backup_database` | `request: BackupRequest` | `BackupResult` |
+| `restore_database` | `request: RestoreRequest` | `RestoreResult` |
+| `list_jobs` / `save_job` / `delete_job` / `run_job_now` / `list_job_runs` | job(s) | jobs / run |
+| `list_db_users` / `create_db_user` / `drop_db_user` / `list_grants` / `grant_privilege` / `revoke_privilege` | request structs | users / grants |
+| `get_schema_graph` | `id, database` | `SchemaGraph` |
+
+`execute_query` gains an optional `queryId`. Cancelled statements reject with
+`code: "cancelled"`. `TransferFormat` is now
+`"csv" | "json" | "sql" | "xlsx" | "xml"`; XML uses
+`<keizquery><row><col name="…">…</col></row></keizquery>` with `null="true"`
+for NULL. Comparison is same-family only; data diffs need a key and are capped.
+Applying a diff or restoring a dump is refused on read-only connections.

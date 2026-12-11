@@ -5,6 +5,7 @@ import {
   FileCode,
   PencilRuler,
   Table2,
+  Network,
   X,
 } from "lucide-react";
 import clsx from "clsx";
@@ -22,6 +23,8 @@ function TabIcon({ tab }: { tab: DocTab }) {
       return <PencilRuler size={13} aria-hidden="true" />;
     case "mongo-collection":
       return <Braces size={13} aria-hidden="true" />;
+    case "er-diagram":
+      return <Network size={13} aria-hidden="true" />;
   }
 }
 
@@ -35,6 +38,8 @@ function tabKindLabel(tab: DocTab): string {
       return "Table designer";
     case "mongo-collection":
       return "Collection";
+    case "er-diagram":
+      return "Relationships";
   }
 }
 

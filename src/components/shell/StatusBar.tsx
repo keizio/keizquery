@@ -56,7 +56,9 @@ export function StatusBar() {
                   ? `data · ${activeTab.database}.${activeTab.table}`
                   : activeTab.kind === "designer"
                     ? `designer · ${activeTab.database}`
-                    : `documents · ${activeTab.database}.${activeTab.collection}`}
+                    : activeTab.kind === "er-diagram"
+                      ? `relationships · ${activeTab.database}`
+                      : `documents · ${activeTab.database}.${activeTab.collection}`}
             </span>
           </>
         ) : null}

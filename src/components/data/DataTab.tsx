@@ -3,6 +3,7 @@ import {
   ArrowDown,
   ArrowUp,
   CircleExclamationPoint,
+  Columns3,
   Copy,
   Download,
   Eye,
@@ -26,6 +27,7 @@ import {
   fetchRows,
   getTableSchema,
   insertRow,
+  copySql,
   toIpcError,
   updateRow,
   type Cell,
@@ -40,11 +42,24 @@ import {
   cellEditText,
   cellText,
   coerceCell,
-  rowToCsv,
-  rowToJson,
   rowsToCsv,
   rowsToJson,
 } from "../../lib/cells";
+import {
+  describeSelection,
+  describesFullRows,
+  extendSelection,
+  isSingleCell,
+  isSingleRow,
+  selectAll,
+  selectCell,
+  selectColumn,
+  selectRow,
+  selectionBounds,
+  selectionContains,
+  type GridSelection,
+} from "../../lib/grid-selection";
+import { copyAsCsv, copyAsJson, copyAsTsv } from "../../lib/sql-copy";
 import { copyText } from "../../lib/clipboard";
 import { formatDuration } from "../../lib/format";
 import { newId } from "../../lib/storage";
@@ -72,17 +87,12 @@ interface DisplayRow {
   dirty: boolean;
 }
 
-interface CellMenu {
+interface GridMenu {
   x: number;
   y: number;
-  rowKey: string;
-  column: string;
-}
-
-interface RowMenu {
-  x: number;
-  y: number;
-  rowKey: string;
+  rowIndex: number;
+  columnIndex: number;
+  target: "cell" | "row" | "column" | "all";
 }
 
 type SortState = { column: string; dir: "asc" | "desc" } | null;
@@ -144,9 +154,9 @@ export function DataTab({ tab }: { tab: TableDataDocTab }) {
   const [inserts, setInserts] = useState<InsertRow[]>([]);
   const [deletes, setDeletes] = useState<Set<number>>(() => new Set());
   const [selectedRow, setSelectedRow] = useState<string | null>(null);
+  const [selection, setSelection] = useState<GridSelection | null>(null);
   const [editing, setEditing] = useState<{ rowKey: string; column: string } | null>(null);
-  const [cellMenu, setCellMenu] = useState<CellMenu | null>(null);
-  const [rowMenu, setRowMenu] = useState<RowMenu | null>(null);
+  const [menu, setMenu] = useState<GridMenu | null>(null);
   const [viewer, setViewer] = useState<ViewerCell | null>(null);
   const [applyConfirm, setApplyConfirm] = useState(false);
   const [applying, setApplying] = useState(false);
@@ -155,6 +165,8 @@ export function DataTab({ tab }: { tab: TableDataDocTab }) {
   const [transfer, setTransfer] = useState<"import" | "export" | null>(null);
 
   const requestToken = useRef(0);
+  const gridRef = useRef<HTMLDivElement>(null);
+  const dragging = useRef(false);
 
   useEffect(() => {
     let alive = true;
@@ -259,6 +271,145 @@ export function DataTab({ tab }: { tab: TableDataDocTab }) {
   }, [page, edits, deletes, inserts, effectiveColumns]);
 
   const selected = displayRows.find((row) => row.key === selectedRow) ?? null;
+  const selectionBox = selection ? selectionBounds(selection) : null;
+  const selectionRows = selectionBox
+    ? displayRows.slice(selectionBox.top, selectionBox.bottom + 1)
+    : [];
+  const menuRow = menu ? displayRows[menu.rowIndex] : undefined;
+
+  useEffect(() => {
+    const stop = () => {
+      dragging.current = false;
+    };
+    window.addEventListener("mouseup", stop);
+    return () => window.removeEventListener("mouseup", stop);
+  }, []);
+
+  useEffect(() => {
+    setSelection(null);
+  }, [appliedFilters, offset, pageSize, refreshNonce, sort]);
+
+  const selectAllCells = () => {
+    if (displayRows.length === 0 || effectiveColumns.length === 0) return;
+    setSelection(selectAll(displayRows.length, effectiveColumns.length));
+    setSelectedRow(displayRows[0]?.key ?? null);
+    gridRef.current?.focus();
+  };
+
+  const selectAllRows = () => {
+    if (!selectionBox || displayRows.length === 0) return;
+    setSelection({
+      anchorRow: 0,
+      anchorCol: selectionBox.left,
+      focusRow: displayRows.length - 1,
+      focusCol: selectionBox.right,
+    });
+    gridRef.current?.focus();
+  };
+
+  const selectWholeRow = (event: React.MouseEvent, rowIndex: number) => {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    gridRef.current?.focus();
+    setSelectedRow(displayRows[rowIndex]?.key ?? null);
+    setMenu(null);
+    setSelection((current) =>
+      event.shiftKey && current
+        ? extendSelection(current, rowIndex, current.focusCol)
+        : selectRow(rowIndex, effectiveColumns.length),
+    );
+  };
+
+  const selectWholeColumn = (column: number) => {
+    if (displayRows.length === 0) return;
+    setSelection(selectColumn(column, displayRows.length));
+    gridRef.current?.focus();
+  };
+
+  const startCellSelection = (
+    event: React.MouseEvent,
+    rowIndex: number,
+    column: number,
+  ) => {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    gridRef.current?.focus();
+    setSelectedRow(displayRows[rowIndex]?.key ?? null);
+    setMenu(null);
+    if (event.shiftKey && selection) {
+      setSelection(extendSelection(selection, rowIndex, column));
+      dragging.current = false;
+    } else {
+      setSelection(selectCell(rowIndex, column));
+      dragging.current = true;
+    }
+  };
+
+  const enterCell = (rowIndex: number, column: number) => {
+    if (!dragging.current) return;
+    setSelection((current) =>
+      current ? extendSelection(current, rowIndex, column) : selectCell(rowIndex, column),
+    );
+  };
+
+  const openCellMenu = (event: React.MouseEvent, rowIndex: number, column: number) => {
+    event.preventDefault();
+    if (!selectionContains(selection, rowIndex, column)) {
+      setSelection(selectCell(rowIndex, column));
+    }
+    setSelectedRow(displayRows[rowIndex]?.key ?? null);
+    setMenu({
+      x: event.clientX,
+      y: event.clientY,
+      rowIndex,
+      columnIndex: column,
+      target: "cell",
+    });
+  };
+
+  const openRowMenu = (event: React.MouseEvent, rowIndex: number) => {
+    event.preventDefault();
+    const inside =
+      selectionBox !== null &&
+      rowIndex >= selectionBox.top &&
+      rowIndex <= selectionBox.bottom &&
+      describesFullRows(selectionBox, effectiveColumns.length);
+    if (!inside) setSelection(selectRow(rowIndex, effectiveColumns.length));
+    setSelectedRow(displayRows[rowIndex]?.key ?? null);
+    setMenu({
+      x: event.clientX,
+      y: event.clientY,
+      rowIndex,
+      columnIndex: -1,
+      target: "row",
+    });
+  };
+
+  const openColumnMenu = (event: React.MouseEvent, column: number) => {
+    event.preventDefault();
+    const inside =
+      selectionBox !== null && column >= selectionBox.left && column <= selectionBox.right;
+    if (!inside) selectWholeColumn(column);
+    setMenu({
+      x: event.clientX,
+      y: event.clientY,
+      rowIndex: 0,
+      columnIndex: column,
+      target: "column",
+    });
+  };
+
+  const openAllMenu = (event: React.MouseEvent) => {
+    event.preventDefault();
+    selectAllCells();
+    setMenu({
+      x: event.clientX,
+      y: event.clientY,
+      rowIndex: 0,
+      columnIndex: 0,
+      target: "all",
+    });
+  };
 
   const columnIndex = (name: string) => effectiveColumns.findIndex((column) => column.name === name);
 
@@ -555,115 +706,264 @@ export function DataTab({ tab }: { tab: TableDataDocTab }) {
     }
   };
 
-  const cellMenuItems: MenuItem[] = cellMenu
-    ? [
-        {
-          label: "View cell",
-          icon: <Eye size={13} />,
-          onSelect: () =>
-            setViewer({
-              cell: currentCell(cellMenu.rowKey, cellMenu.column),
-              column: cellMenu.column,
-              typeName: effectiveColumns.find((column) => column.name === cellMenu.column)?.typeName,
-            }),
-        },
-        {
-          label: "Edit cell",
-          icon: <Pencil size={13} />,
-          disabled: !canEdit,
-          onSelect: () => setEditing({ rowKey: cellMenu.rowKey, column: cellMenu.column }),
-        },
-        {
-          label: "Set NULL",
-          icon: <CircleExclamationPoint size={13} />,
-          disabled: !canEdit,
-          onSelect: () => setCellValue(cellMenu.rowKey, cellMenu.column, { k: "null" }),
-        },
-        {
-          label: "Set empty string",
-          disabled: !canEdit,
-          onSelect: () => setCellValue(cellMenu.rowKey, cellMenu.column, { k: "text", v: "" }),
-        },
-        { label: "", separator: true },
-        {
-          label: "Copy cell",
-          icon: <Copy size={13} />,
-          onSelect: () => {
-            const cell = currentCell(cellMenu.rowKey, cellMenu.column);
-            void copy(cell.k === "null" ? "NULL" : cellText(cell), "Cell");
-          },
-        },
-        {
-          label: "Copy row as CSV",
-          icon: <Table2 size={13} />,
-          onSelect: () => {
-            const row = displayRows.find((item) => item.key === cellMenu.rowKey);
-            if (row) void copy(rowToCsv(effectiveColumns, row.cells), "Row");
-          },
-        },
-        {
-          label: "Copy row as JSON",
-          icon: <FileBraces size={13} />,
-          onSelect: () => {
-            const row = displayRows.find((item) => item.key === cellMenu.rowKey);
-            if (row) void copy(rowToJson(effectiveColumns, row.cells), "Row");
-          },
-        },
-        { label: "", separator: true },
-        {
-          label: "Duplicate row",
-          disabled: !canEdit,
-          onSelect: () => duplicateRow(cellMenu.rowKey),
-        },
-        {
-          label: cellMenu.rowKey.startsWith("n:")
-            ? "Discard new row"
-            : deletes.has(Number(cellMenu.rowKey.slice(2)))
-              ? "Restore row"
-              : "Delete row",
-          icon: <Trash size={13} />,
-          danger: true,
-          disabled: !canEdit,
-          onSelect: () => toggleDelete(cellMenu.rowKey),
-        },
-      ]
-    : [];
+  const copySqlSelection = async (mode: "insert" | "update") => {
+    if (!selectionBox) {
+      notify("Select cells first.", "error");
+      return;
+    }
+    const selectedIndexes: number[] = [];
+    for (let index = selectionBox.left; index <= selectionBox.right; index += 1) {
+      selectedIndexes.push(index);
+    }
+    const rows =
+      mode === "update"
+        ? selectionRows.filter((row) => row.kind !== "insert")
+        : selectionRows;
+    if (rows.length === 0) {
+      notify(
+        mode === "update"
+          ? "UPDATE needs at least one saved row."
+          : "Nothing to copy for this selection.",
+        "error",
+      );
+      return;
+    }
 
-  const rowMenuItems: MenuItem[] = rowMenu
+    let indexes = selectedIndexes;
+    if (mode === "update") {
+      if (pkColumns.length === 0) {
+        notify("UPDATE needs a primary key on this table.", "error");
+        return;
+      }
+      if (!hasNonKeyColumns) {
+        notify("UPDATE needs a non-key column on this table.", "error");
+        return;
+      }
+      const keyIndexes = pkColumns
+        .map((name) => effectiveColumns.findIndex((column) => column.name === name))
+        .filter((index) => index >= 0);
+      if (keyIndexes.length !== pkColumns.length) {
+        notify("A primary-key column is missing from this page.", "error");
+        return;
+      }
+      const keySet = new Set(keyIndexes);
+      const base = selectedIndexes.filter((index) => !keySet.has(index));
+      indexes =
+        base.length > 0
+          ? [...base, ...keyIndexes]
+          : [
+              ...effectiveColumns
+                .map((_, index) => index)
+                .filter((index) => !keySet.has(index)),
+              ...keyIndexes,
+            ];
+    }
+
+    const columns = indexes.map((index) => effectiveColumns[index].name);
+    const payload = rows.map((row) =>
+      indexes.map((index) => row.cells[index] ?? ({ k: "null" } as Cell)),
+    );
+    try {
+      const result = await copySql({
+        connectionId: tab.connectionId,
+        database: tab.database,
+        table: tab.table,
+        mode,
+        columns,
+        rows: payload,
+        keys: mode === "update" ? pkColumns : [],
+      });
+      await copy(
+        result.text,
+        mode === "insert" ? "INSERT statements" : "UPDATE statements",
+      );
+    } catch (error) {
+      const ipcError = toIpcError(error);
+      notify("Copy failed.", "error", `${ipcError.code}: ${ipcError.message}`);
+    }
+  };
+
+  const copySelection = async (
+    kind: "tsv" | "csv" | "json" | "insert" | "update",
+  ) => {
+    if (!selectionBox) {
+      notify("Select cells first.", "error");
+      return;
+    }
+    if (kind === "insert" || kind === "update") {
+      await copySqlSelection(kind);
+      return;
+    }
+    const labels = {
+      tsv: "Cells",
+      csv: "Selection as CSV",
+      json: "Selection as JSON",
+    } as const;
+    let text = "";
+    switch (kind) {
+      case "tsv":
+        text = copyAsTsv(selectionBox, selectionRows);
+        break;
+      case "csv":
+        text = copyAsCsv(effectiveColumns, selectionBox, selectionRows);
+        break;
+      case "json":
+        text = copyAsJson(effectiveColumns, selectionBox, selectionRows);
+        break;
+    }
+    if (!text) {
+      notify("Nothing to copy for this selection.", "error");
+      return;
+    }
+    await copy(text, labels[kind]);
+  };
+
+  const onGridKeyDown = (event: React.KeyboardEvent) => {
+    const target = event.target as HTMLElement;
+    if (target.closest("input, textarea, select")) return;
+    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "a") {
+      event.preventDefault();
+      selectAllCells();
+      return;
+    }
+    if (event.key === "Escape") {
+      setSelection(null);
+      setMenu(null);
+      return;
+    }
+    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "c" && selectionBox) {
+      event.preventDefault();
+      void copySelection("tsv");
+    }
+  };
+
+  const hasNonKeyColumns = effectiveColumns.some(
+    (column) => !pkColumns.includes(column.name),
+  );
+  const menuSingleCell = selectionBox ? isSingleCell(selectionBox) : false;
+  const menuSingleRow = selectionBox ? isSingleRow(selectionBox) : false;
+  const menuFullRow =
+    menuSingleRow &&
+    selectionBox !== null &&
+    describesFullRows(selectionBox, effectiveColumns.length);
+  const focusedRow =
+    selectionBox && displayRows[selectionBox.top] ? displayRows[selectionBox.top] : undefined;
+  const focusedColumn =
+    selectionBox && effectiveColumns[selectionBox.left]
+      ? effectiveColumns[selectionBox.left]
+      : undefined;
+  const hasExistingRows = selectionRows.some((row) => row.kind === "existing");
+
+  const gridMenuItems: MenuItem[] = menu
     ? [
+        ...(menuSingleCell && focusedRow && focusedColumn
+          ? ([
+              {
+                label: "View cell",
+                icon: <Eye size={13} />,
+                onSelect: () =>
+                  setViewer({
+                    cell: currentCell(focusedRow.key, focusedColumn.name),
+                    column: focusedColumn.name,
+                    typeName: focusedColumn.typeName,
+                  }),
+              },
+              {
+                label: "Edit cell",
+                icon: <Pencil size={13} />,
+                disabled: !canEdit,
+                onSelect: () =>
+                  setEditing({ rowKey: focusedRow.key, column: focusedColumn.name }),
+              },
+              {
+                label: "Set NULL",
+                icon: <CircleExclamationPoint size={13} />,
+                disabled: !canEdit,
+                onSelect: () =>
+                  setCellValue(focusedRow.key, focusedColumn.name, { k: "null" }),
+              },
+              {
+                label: "Set empty string",
+                disabled: !canEdit,
+                onSelect: () =>
+                  setCellValue(focusedRow.key, focusedColumn.name, { k: "text", v: "" }),
+              },
+              { label: "", separator: true },
+            ] as MenuItem[])
+          : []),
+        ...(menuFullRow && menuRow && canEdit
+          ? ([
+              {
+                label: "Duplicate row",
+                icon: <Rows3 size={13} />,
+                onSelect: () => duplicateRow(menuRow.key),
+              },
+              {
+                label: menuRow.key.startsWith("n:")
+                  ? "Discard new row"
+                  : deletes.has(Number(menuRow.key.slice(2)))
+                    ? "Restore row"
+                    : "Delete row",
+                icon: <Trash size={13} />,
+                danger: true,
+                onSelect: () => toggleDelete(menuRow.key),
+              },
+              { label: "", separator: true },
+            ] as MenuItem[])
+          : []),
         {
-          label: "Duplicate row",
-          icon: <Rows3 size={13} />,
-          disabled: !canEdit,
-          onSelect: () => duplicateRow(rowMenu.rowKey),
+          label: menuSingleCell ? "Copy cell" : "Copy cells (tab-separated)",
+          icon: <Copy size={13} />,
+          disabled: !selectionBox,
+          onSelect: () => void copySelection("tsv"),
         },
         {
-          label: rowMenu.rowKey.startsWith("n:")
-            ? "Discard new row"
-            : deletes.has(Number(rowMenu.rowKey.slice(2)))
-              ? "Restore row"
-              : "Delete row",
-          icon: <Trash size={13} />,
-          danger: true,
-          disabled: !canEdit,
-          onSelect: () => toggleDelete(rowMenu.rowKey),
+          label: "Copy as CSV",
+          icon: <Table2 size={13} />,
+          disabled: !selectionBox,
+          onSelect: () => void copySelection("csv"),
+        },
+        {
+          label: "Copy as JSON",
+          icon: <FileBraces size={13} />,
+          disabled: !selectionBox,
+          onSelect: () => void copySelection("json"),
+        },
+        {
+          label: "Copy as INSERT",
+          icon: <Plus size={13} />,
+          disabled: selectionRows.length === 0,
+          onSelect: () => void copySelection("insert"),
+        },
+        {
+          label: "Copy as UPDATE",
+          icon: <Pencil size={13} />,
+          disabled: !hasExistingRows || pkColumns.length === 0 || !hasNonKeyColumns,
+          onSelect: () => void copySelection("update"),
         },
         { label: "", separator: true },
         {
-          label: "Copy row as CSV",
-          icon: <Table2 size={13} />,
-          onSelect: () => {
-            const row = displayRows.find((item) => item.key === rowMenu.rowKey);
-            if (row) void copy(rowToCsv(effectiveColumns, row.cells), "Row");
-          },
+          label: "Select all rows",
+          icon: <Rows3 size={13} />,
+          disabled: !selectionBox || displayRows.length === 0,
+          onSelect: selectAllRows,
         },
         {
-          label: "Copy row as JSON",
-          icon: <FileBraces size={13} />,
-          onSelect: () => {
-            const row = displayRows.find((item) => item.key === rowMenu.rowKey);
-            if (row) void copy(rowToJson(effectiveColumns, row.cells), "Row");
-          },
+          label: "Select column",
+          icon: <Columns3 size={13} />,
+          disabled: !menu || menu.columnIndex < 0 || displayRows.length === 0,
+          onSelect: () => selectWholeColumn(menu.columnIndex),
+        },
+        {
+          label: "Select all cells",
+          icon: <Table2 size={13} />,
+          disabled: displayRows.length === 0 || effectiveColumns.length === 0,
+          onSelect: selectAllCells,
+        },
+        {
+          label: "Clear selection",
+          disabled: !selection,
+          onSelect: () => setSelection(null),
         },
       ]
     : [];
@@ -855,22 +1155,39 @@ export function DataTab({ tab }: { tab: TableDataDocTab }) {
         ) : pageError ? (
           <ErrorState error={pageError} onRetry={() => void fetchPage()} />
         ) : (
-          <div className="grid-scroll">
+          <div
+            className="grid-scroll grid-selectable"
+            ref={gridRef}
+            tabIndex={0}
+            onKeyDown={onGridKeyDown}
+          >
             <table className="data-grid editable-grid" aria-label={`${tab.table} rows`}>
               <thead>
                 <tr>
-                  <th className="rownum-col" scope="col">
+                  <th
+                    className="rownum-col grid-select-all"
+                    scope="col"
+                    title="Select all cells (⌘A)"
+                    onClick={selectAllCells}
+                    onContextMenu={openAllMenu}
+                  >
                     #
                   </th>
-                  {effectiveColumns.map((column) => {
+                  {effectiveColumns.map((column, headerIndex) => {
                     const info = schema?.columns.find((item) => item.name === column.name);
                     const sorted = sort?.column === column.name;
+                    const columnSelected =
+                      selectionBox !== null &&
+                      headerIndex >= selectionBox.left &&
+                      headerIndex <= selectionBox.right;
                     return (
                       <th
                         key={column.name}
                         scope="col"
                         title={`${column.name} · ${column.typeName}`}
+                        className={clsx(columnSelected && "th-selected")}
                         aria-sort={sorted ? (sort?.dir === "asc" ? "ascending" : "descending") : "none"}
+                        onContextMenu={(event) => openColumnMenu(event, headerIndex)}
                       >
                         <button
                           type="button"
@@ -900,23 +1217,31 @@ export function DataTab({ tab }: { tab: TableDataDocTab }) {
                 </tr>
               </thead>
               <tbody>
-                {displayRows.map((row) => (
+                {displayRows.map((row, rowIndex) => {
+                  const rowSelected =
+                    selectionBox !== null &&
+                    rowIndex >= selectionBox.top &&
+                    rowIndex <= selectionBox.bottom &&
+                    describesFullRows(selectionBox, effectiveColumns.length);
+                  return (
                   <tr
                     key={row.key}
                     className={clsx(
                       row.deleted && "row-deleted",
                       row.kind === "insert" && "row-insert",
                       row.dirty && !row.deleted && "row-dirty",
-                      selectedRow === row.key && "row-selected",
+                      rowSelected && "row-selected",
                     )}
                     onClick={() => setSelectedRow(row.key)}
-                    onContextMenu={(event) => {
-                      event.preventDefault();
-                      setSelectedRow(row.key);
-                      setRowMenu({ x: event.clientX, y: event.clientY, rowKey: row.key });
-                    }}
                   >
-                    <td className="rownum-col">
+                    <td
+                      className={clsx(
+                        "rownum-col",
+                        rowSelected && "rownum-selected",
+                      )}
+                      onMouseDown={(event) => selectWholeRow(event, rowIndex)}
+                      onContextMenu={(event) => openRowMenu(event, rowIndex)}
+                    >
                       {row.kind === "insert" ? (
                         <span className="new-row-marker">NEW</span>
                       ) : (
@@ -953,8 +1278,13 @@ export function DataTab({ tab }: { tab: TableDataDocTab }) {
                             "data-cell",
                             cellClassName(cell),
                             (row.dirty || row.kind === "insert") && "cell-staged",
+                            selectionContains(selection, rowIndex, cellIndex) && "cell-selected",
                           )}
                           title={cell.k === "null" ? "NULL" : cellText(cell)}
+                          onMouseDown={(event) =>
+                            startCellSelection(event, rowIndex, cellIndex)
+                          }
+                          onMouseEnter={() => enterCell(rowIndex, cellIndex)}
                           onDoubleClick={() => {
                             const view =
                               !canEdit ||
@@ -971,16 +1301,9 @@ export function DataTab({ tab }: { tab: TableDataDocTab }) {
                             }
                             setEditing({ rowKey: row.key, column: column.name });
                           }}
-                          onContextMenu={(event) => {
-                            event.preventDefault();
-                            setSelectedRow(row.key);
-                            setCellMenu({
-                              x: event.clientX,
-                              y: event.clientY,
-                              rowKey: row.key,
-                              column: column.name,
-                            });
-                          }}
+                          onContextMenu={(event) =>
+                            openCellMenu(event, rowIndex, cellIndex)
+                          }
                         >
                           {cell.k === "null" ? (
                             <span className="null-cell" aria-label="NULL">
@@ -995,7 +1318,8 @@ export function DataTab({ tab }: { tab: TableDataDocTab }) {
                       );
                     })}
                   </tr>
-                ))}
+                  );
+                })}
                 {displayRows.length === 0 ? (
                   <tr>
                     <td colSpan={effectiveColumns.length + 1} className="grid-empty-cell">
@@ -1030,6 +1354,11 @@ export function DataTab({ tab }: { tab: TableDataDocTab }) {
           {appliedFilters.length > 0 ? ` · ${appliedFilters.length} filter${appliedFilters.length === 1 ? "" : "s"}` : ""}
           {sort ? ` · sorted by ${sort.column} ${sort.dir}` : ""}
         </span>
+        {selectionBox ? (
+          <span className="selection-summary" role="status">
+            {describeSelection(selectionBox)} selected · ⌘C copies
+          </span>
+        ) : null}
         <span className="spacer" />
         <label className="page-size">
           Rows
@@ -1088,23 +1417,21 @@ export function DataTab({ tab }: { tab: TableDataDocTab }) {
         ) : null}
       </div>
 
-      {cellMenu ? (
+      {menu ? (
         <ContextMenu
-          x={cellMenu.x}
-          y={cellMenu.y}
-          items={cellMenuItems}
-          onClose={() => setCellMenu(null)}
-          label={`Cell ${cellMenu.column} actions`}
-        />
-      ) : null}
-
-      {rowMenu ? (
-        <ContextMenu
-          x={rowMenu.x}
-          y={rowMenu.y}
-          items={rowMenuItems}
-          onClose={() => setRowMenu(null)}
-          label="Row actions"
+          x={menu.x}
+          y={menu.y}
+          items={gridMenuItems}
+          onClose={() => setMenu(null)}
+          label={
+            menu.target === "row"
+              ? "Row actions"
+              : menu.target === "column"
+                ? `Column ${effectiveColumns[menu.columnIndex]?.name ?? ""} actions`
+                : menu.target === "all"
+                  ? "All cells actions"
+                  : "Cell actions"
+          }
         />
       ) : null}
 
