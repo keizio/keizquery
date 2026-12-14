@@ -16,8 +16,11 @@ variant without telling the Tech Lead.
   data and NULL stay distinguishable.
 - Connections are opened lazily by Rust; the frontend never sees a password
   after saving and never talks to a database directly.
-- `database` means database on MySQL/MariaDB/MongoDB and **schema** on
-  PostgreSQL (the connection's database is fixed at connect time).
+- `database` means the database on every engine (for PostgreSQL, a name from
+  `pg_database`). `schema` is the PostgreSQL namespace inside that database;
+  MySQL/MariaDB/MongoDB callers pass the database as `schema` because they have
+  no second level. The tree is `connection → database → schema → objects` on
+  PostgreSQL and `connection → database → objects` elsewhere.
 
 ## Types (`src/lib/ipc.ts`)
 
@@ -194,6 +197,7 @@ export type TransferFormat = "csv" | "json" | "sql";
 export interface ExportRequest {
   connectionId: string;
   database: string;
+  schema: string;
   table: string;
   format: TransferFormat;
   path: string;                 // absolute, chosen with the dialog plugin
@@ -207,6 +211,7 @@ export interface ExportResult { path: string; rows: number; bytes: number; }
 export interface ImportRequest {
   connectionId: string;
   database: string;
+  schema: string;
   table: string;
   format: TransferFormat;
   path: string;
@@ -228,6 +233,7 @@ export type CopyMode = "insert" | "update";
 export interface CopySqlRequest {
   connectionId: string;
   database: string;
+  schema: string;
   table: string;
   mode: CopyMode;
   columns: string[];
@@ -312,42 +318,49 @@ the DNS SRV/TXT records; an explicit port is rejected. Multi-host
 | `test_connection` | `input: ConnectionInput` | `ConnectionInfo` |
 | `connect_connection` | `id` | `ConnectionInfo` |
 | `disconnect_connection` | `id` | `void` |
-| `list_databases` | `id` | `string[]` |
+| `list_databases` | `id` | `string[]` (actual databases on every engine) |
+| `list_schemas` | `id, database` | `string[]` (PostgreSQL; empty elsewhere) |
 
 `test_connection` uses the supplied password when present, otherwise the saved
-one. `connect_connection` caches a pool for 10 minutes idle and returns the
-server version, the namespaces, and the round-trip latency.
+one. `connect_connection` caches pools for 10 minutes idle (one per database on
+PostgreSQL) and returns the server version, the accessible databases, and the
+round-trip latency. `namespaceLabel` is the second level: `schema` on PostgreSQL
+and `database` elsewhere.
 
 ### Objects and schema
 
 | Command | Args | Returns |
 |---|---|---|
-| `list_objects` | `id, database` | `DbObject[]` |
-| `get_table_schema` | `id, database, table` | `TableSchema` |
-| `drop_table` | `id, database, table` | `void` |
-| `create_database` | `id, database` | `void` |
-| `drop_database` | `id, database` | `void` |
+| `list_objects` | `id, database, schema` | `DbObject[]` |
+| `get_table_schema` | `id, database, schema, table` | `TableSchema` |
+| `drop_table` | `id, database, schema, table` | `void` |
+| `create_database` | `id, database` | `void` (PostgreSQL `CREATE DATABASE`) |
+| `drop_database` | `id, database` | `void` (PostgreSQL `DROP DATABASE`) |
+| `create_schema` | `id, database, schema` | `void` (PostgreSQL only) |
+| `drop_schema` | `id, database, schema` | `void` (PostgreSQL only) |
 
 ### Query and grid
 
 | Command | Args | Returns |
 |---|---|---|
-| `execute_query` | `id, database, sql, limit?` | `QueryResult` |
-| `fetch_rows` | `id, database, table, query: RowQuery` | `TablePage` |
-| `insert_row` | `id, database, table, values: Record<string, Cell>` | `WriteResult` |
-| `update_row` | `id, database, table, values, key` | `WriteResult` |
-| `delete_row` | `id, database, table, key` | `WriteResult` |
+| `execute_query` | `id, database, schema, sql, limit?` | `QueryResult` |
+| `fetch_rows` | `id, database, schema, table, query: RowQuery` | `TablePage` |
+| `insert_row` | `id, database, schema, table, values: Record<string, Cell>` | `WriteResult` |
+| `update_row` | `id, database, schema, table, values, key` | `WriteResult` |
+| `delete_row` | `id, database, schema, table, key` | `WriteResult` |
 
 `execute_query` splits the script into statements, runs them in order and returns
 the last result set. `limit` (default 500, max 5000) truncates SELECT output.
-Writes are refused on a read-only profile with `code: "validation"`.
+On PostgreSQL, `execute_query` sets `search_path` to `schema` on the pooled
+connection before running the script. Writes are refused on a read-only profile
+with `code: "validation"`.
 
 ### Table designer
 
 | Command | Args | Returns |
 |---|---|---|
-| `preview_table_design` | `id, database, design` | `DdlPreview` |
-| `apply_table_design` | `id, database, design` | `DdlPreview` |
+| `preview_table_design` | `id, database, schema, design` | `DdlPreview` |
+| `apply_table_design` | `id, database, schema, design` | `DdlPreview` |
 
 `apply_table_design` returns the statements it ran. Alter supports add, drop and
 rename columns, type/nullable/default/comment changes, and index add/drop.
@@ -450,7 +463,7 @@ interface SshConfig {
 | `restore_database` | `request: RestoreRequest` | `RestoreResult` |
 | `list_jobs` / `save_job` / `delete_job` / `run_job_now` / `list_job_runs` | job(s) | jobs / run |
 | `list_db_users` / `create_db_user` / `drop_db_user` / `list_grants` / `grant_privilege` / `revoke_privilege` | request structs | users / grants |
-| `get_schema_graph` | `id, database` | `SchemaGraph` |
+| `get_schema_graph` | `id, database, schema` | `SchemaGraph` |
 
 `execute_query` gains an optional `queryId`. Cancelled statements reject with
 `code: "cancelled"`. `TransferFormat` is now

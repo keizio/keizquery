@@ -530,7 +530,7 @@ export function ConnectionDialog({ profile, onClose }: Props) {
 
             <label className="field field-span-2">
               <span className="field-label">
-                {meta.namespaceLabel === "schema" ? "Database (fixed at connect)" : "Default database"}
+                Default database
               </span>
               <input
                 className="input"
@@ -870,8 +870,7 @@ export function ConnectionDialog({ profile, onClose }: Props) {
               Connected in {Math.round(testResult.latencyMs)} ms
             </span>
             <span className="test-detail">
-              {testResult.serverVersion} · {testResult.databases.length}{" "}
-              {testResult.namespaceLabel}
+              {testResult.serverVersion} · {testResult.databases.length} database
               {testResult.databases.length === 1 ? "" : "s"} visible
             </span>
           </div>

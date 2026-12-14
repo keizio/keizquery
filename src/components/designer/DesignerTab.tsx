@@ -140,7 +140,7 @@ export function DesignerTab({ tab }: { tab: DesignerDocTab }) {
     let alive = true;
     setLoading(true);
     setLoadError(null);
-    getTableSchema(tab.connectionId, tab.database, tab.table)
+    getTableSchema(tab.connectionId, tab.database, tab.schema, tab.table)
       .then((value) => {
         if (!alive) return;
         const next = fromSchema(value);
@@ -160,7 +160,7 @@ export function DesignerTab({ tab }: { tab: DesignerDocTab }) {
     return () => {
       alive = false;
     };
-  }, [dialect, loadNonce, tab.connectionId, tab.database, tab.table]);
+  }, [dialect, loadNonce, tab.connectionId, tab.database, tab.schema, tab.table]);
 
   useEffect(() => {
     setTabDirty(tab.id, dirty);
@@ -308,7 +308,7 @@ export function DesignerTab({ tab }: { tab: DesignerDocTab }) {
     setPreviewing(true);
     setPreviewError(null);
     try {
-      const result = await previewTableDesign(tab.connectionId, tab.database, design);
+      const result = await previewTableDesign(tab.connectionId, tab.database, tab.schema, design);
       setPreview(result);
       return result;
     } catch (error) {
@@ -329,7 +329,7 @@ export function DesignerTab({ tab }: { tab: DesignerDocTab }) {
     setApplying(true);
     setApplyError(null);
     try {
-      const result = await applyTableDesign(tab.connectionId, tab.database, design);
+      const result = await applyTableDesign(tab.connectionId, tab.database, tab.schema, design);
       const settled: TableDesign = isCreate
         ? { ...design, originalName: design.name }
         : design;
@@ -342,7 +342,7 @@ export function DesignerTab({ tab }: { tab: DesignerDocTab }) {
         isCreate ? `Created ${design.name}.` : `Altered ${design.name}.`,
         "success",
       );
-      invalidateSchemaCache(tab.connectionId, tab.database);
+      invalidateSchemaCache(tab.connectionId, tab.database, tab.schema);
       if (isCreate) {
         updateTab(tab.id, (current) =>
           current.kind === "designer"
@@ -355,7 +355,7 @@ export function DesignerTab({ tab }: { tab: DesignerDocTab }) {
         );
         setDesign(settled);
       }
-      await reloadNamespace(tab.connectionId, tab.database);
+      await reloadNamespace(tab.connectionId, tab.database, tab.schema);
     } catch (error) {
       const ipcError = toIpcError(error);
       setApplyError(ipcError);
@@ -419,7 +419,9 @@ export function DesignerTab({ tab }: { tab: DesignerDocTab }) {
         <span className="doc-context">
           <span className="doc-context-name">{profile?.name ?? "Missing connection"}</span>
           <span className="doc-context-sep">/</span>
-          <span className="mono">{tab.database}</span>
+          <span className="mono">
+            {tab.schema === tab.database ? tab.database : `${tab.database} / ${tab.schema}`}
+          </span>
           <span className="doc-context-sep">/</span>
           <span className="tree-name">{isCreate ? "new table" : design.name}</span>
           <span className="mini-badge">{isCreate ? "CREATE" : "ALTER"}</span>
@@ -906,7 +908,9 @@ export function DesignerTab({ tab }: { tab: DesignerDocTab }) {
             <>
               {preview.statements.length} statement
               {preview.statements.length === 1 ? "" : "s"} will run on{" "}
-              <strong className="mono">{tab.database}</strong>.
+              <strong className="mono">
+                {tab.schema === tab.database ? tab.database : `${tab.database} / ${tab.schema}`}
+              </strong>.
               {preview.warnings.length > 0
                 ? ` ${preview.warnings.length} warning${preview.warnings.length === 1 ? "" : "s"} shown below.`
                 : ""}

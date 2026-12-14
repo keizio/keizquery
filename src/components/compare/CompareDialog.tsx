@@ -44,11 +44,13 @@ function cellText(cell: Cell): string {
 export function CompareDialog({
   connectionId,
   database,
+  schema,
   table,
   onClose,
 }: {
   connectionId: string;
   database: string;
+  schema: string;
   table: string;
   onClose: () => void;
 }) {
@@ -66,6 +68,7 @@ export function CompareDialog({
   );
   const [targetId, setTargetId] = useState(connectionId);
   const [targetDatabase, setTargetDatabase] = useState(database);
+  const [targetSchema, setTargetSchema] = useState(schema);
   const [targetTable, setTargetTable] = useState(table);
   const [keyColumns, setKeyColumns] = useState("");
   const [maxRows, setMaxRows] = useState("10000");
@@ -87,9 +90,11 @@ export function CompareDialog({
       const next = await compareTable({
         sourceConnectionId: connectionId,
         sourceDatabase: database,
+        sourceSchema: schema,
         sourceTable: table,
         targetConnectionId: targetId,
         targetDatabase: targetDatabase.trim(),
+        targetSchema: targetSchema.trim() || targetDatabase.trim(),
         targetTable: targetTable.trim(),
         keyColumns: keyColumns.trim()
           ? keyColumns.split(",").map((value) => value.trim()).filter(Boolean)
@@ -131,7 +136,7 @@ export function CompareDialog({
     <>
       <Dialog
         title="Compare data"
-        subtitle={`${database}.${table}`}
+        subtitle={`${schema === database ? database : `${database}.${schema}`}.${table}`}
         width={820}
         busy={running || applying}
         onClose={onClose}
@@ -190,6 +195,18 @@ export function CompareDialog({
               disabled={running}
             />
           </label>
+          {source?.dialect === "postgres" ? (
+            <label className="field">
+              <span className="field-label">Target schema</span>
+              <input
+                className="input mono"
+                value={targetSchema}
+                onChange={(event) => setTargetSchema(event.target.value)}
+                placeholder="public"
+                disabled={running}
+              />
+            </label>
+          ) : null}
           <label className="field">
             <span className="field-label">Target table</span>
             <input
@@ -303,7 +320,7 @@ export function CompareDialog({
           busy={applying}
           message={
             <>
-              The diff is applied to <strong>{targetDatabase}.{targetTable}</strong> in one
+              The diff is applied to <strong>{targetSchema || targetDatabase}.{targetTable}</strong> in one
               transaction. Inserts, updates
               {includeDeletes ? " and deletes" : ""} are included.
             </>

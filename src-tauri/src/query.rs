@@ -479,16 +479,18 @@ pub async fn execute(
     state: &AppState,
     connection_id: &str,
     database: &str,
+    schema: &str,
     sql: &str,
     limit: Option<u32>,
 ) -> AppResult<QueryResult> {
-    execute_with_cancel(state, connection_id, database, sql, limit, None).await
+    execute_with_cancel(state, connection_id, database, schema, sql, limit, None).await
 }
 
 pub async fn execute_with_cancel(
     state: &AppState,
     connection_id: &str,
     database: &str,
+    schema: &str,
     sql: &str,
     limit: Option<u32>,
     query_id: Option<&str>,
@@ -508,8 +510,7 @@ pub async fn execute_with_cancel(
             ensure_writable(&profile)?;
         }
     }
-    let _ = database;
-    let kind = db::pool_for(state, connection_id).await?;
+    let kind = db::pool_for(state, connection_id, Some(database)).await?;
     let cap = limit.unwrap_or(500).clamp(1, 5000) as usize;
     let started = Instant::now();
     let total = statements.len();
@@ -530,6 +531,13 @@ pub async fn execute_with_cancel(
         }
         PoolKind::Pg(pool) => {
             let mut conn = pool.acquire().await?;
+            if !schema.trim().is_empty() {
+                let set_path = format!(
+                    "SET search_path TO {}",
+                    quote_ident(Dialect::Postgres, schema)
+                );
+                sqlx::query(&set_path).execute(&mut *conn).await?;
+            }
             let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
                 .fetch_one(&mut *conn)
                 .await?;
@@ -765,6 +773,7 @@ pub async fn fetch_rows(
     state: &AppState,
     connection_id: &str,
     database: &str,
+    schema: &str,
     table: &str,
     query: RowQuery,
 ) -> AppResult<TablePage> {
@@ -772,9 +781,9 @@ pub async fn fetch_rows(
     if !profile.dialect.is_sql() {
         return Err(AppError::unsupported("Use the collection view for MongoDB."));
     }
-    let kind = db::pool_for(state, connection_id).await?;
+    let kind = db::pool_for(state, connection_id, Some(database)).await?;
     let dialect = profile.dialect;
-    let target = qualify(dialect, database, table);
+    let target = qualify(dialect, schema, table);
     let limit = query.limit.clamp(1, 1000);
     let where_sql = where_clause(dialect, &query.filters)?;
     let started = Instant::now();
@@ -846,7 +855,6 @@ async fn run_write(
     state: &AppState,
     connection_id: &str,
     database: &str,
-    table: &str,
     sql: String,
 ) -> AppResult<WriteResult> {
     let profile = db::profile(state, connection_id)?;
@@ -854,8 +862,7 @@ async fn run_write(
         return Err(AppError::unsupported("Use the document editor for MongoDB."));
     }
     ensure_writable(&profile)?;
-    let kind = db::pool_for(state, connection_id).await?;
-    let _ = (database, table);
+    let kind = db::pool_for(state, connection_id, Some(database)).await?;
     match kind {
         PoolKind::MySql(pool) => {
             let res = sqlx::query(&sql).execute(&pool).await?;
@@ -890,6 +897,7 @@ pub async fn insert_row(
     state: &AppState,
     connection_id: &str,
     database: &str,
+    schema: &str,
     table: &str,
     values: BTreeMap<String, Cell>,
 ) -> AppResult<WriteResult> {
@@ -905,17 +913,18 @@ pub async fn insert_row(
         .collect::<AppResult<Vec<_>>>()?;
     let sql = format!(
         "INSERT INTO {}({}) VALUES ({})",
-        qualify(dialect, database, table),
+        qualify(dialect, schema, table),
         cols.join(", "),
         vals.join(", ")
     );
-    run_write(state, connection_id, database, table, sql).await
+    run_write(state, connection_id, database, sql).await
 }
 
 pub async fn update_row(
     state: &AppState,
     connection_id: &str,
     database: &str,
+    schema: &str,
     table: &str,
     values: BTreeMap<String, Cell>,
     key: BTreeMap<String, Cell>,
@@ -931,17 +940,18 @@ pub async fn update_row(
         .collect::<AppResult<Vec<_>>>()?;
     let sql = format!(
         "UPDATE {} SET {} WHERE {}",
-        qualify(dialect, database, table),
+        qualify(dialect, schema, table),
         sets.join(", "),
         key_clause(dialect, &key)?
     );
-    run_write(state, connection_id, database, table, sql).await
+    run_write(state, connection_id, database, sql).await
 }
 
 pub async fn delete_row(
     state: &AppState,
     connection_id: &str,
     database: &str,
+    schema: &str,
     table: &str,
     key: BTreeMap<String, Cell>,
 ) -> AppResult<WriteResult> {
@@ -949,10 +959,10 @@ pub async fn delete_row(
     let dialect = profile.dialect;
     let sql = format!(
         "DELETE FROM {} WHERE {}",
-        qualify(dialect, database, table),
+        qualify(dialect, schema, table),
         key_clause(dialect, &key)?
     );
-    run_write(state, connection_id, database, table, sql).await
+    run_write(state, connection_id, database, sql).await
 }
 
 // ---------------------------------------------------------------------- tests

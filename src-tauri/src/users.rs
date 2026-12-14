@@ -70,14 +70,20 @@ fn ensure_writable(profile: &ConnectionProfile) -> AppResult<()> {
     Ok(())
 }
 
-async fn run_sql(state: &AppState, connection_id: &str, database: &str, sql: &str) -> AppResult<()> {
-    query::execute(state, connection_id, database, sql, None).await?;
+async fn run_sql(
+    state: &AppState,
+    connection_id: &str,
+    database: &str,
+    schema: &str,
+    sql: &str,
+) -> AppResult<()> {
+    query::execute(state, connection_id, database, schema, sql, None).await?;
     Ok(())
 }
 
 pub async fn list(state: &AppState, connection_id: &str) -> AppResult<Vec<DbUser>> {
     let profile = db::profile(state, connection_id)?;
-    let kind = db::pool_for(state, connection_id).await?;
+    let kind = db::pool_for(state, connection_id, None).await?;
     match (kind, profile.dialect) {
         (PoolKind::MySql(pool), _) => {
             use sqlx::Row;
@@ -153,11 +159,12 @@ pub async fn create(
                     query::literal(profile.dialect, &Cell::Text { v: password.to_string() })?
                 ));
             }
-            run_sql(state, &request.connection_id, "", &sql).await?;
+            run_sql(state, &request.connection_id, "", "", &sql).await?;
             if request.superuser {
                 run_sql(
                     state,
                     &request.connection_id,
+                    "",
                     "",
                     &format!(
                         "GRANT ALL PRIVILEGES ON *.* TO '{}'@'{}' WITH GRANT OPTION",
@@ -185,7 +192,7 @@ pub async fn create(
                     query::literal(profile.dialect, &Cell::Text { v: password.to_string() })?
                 ));
             }
-            run_sql(state, &request.connection_id, "", &sql).await?;
+            run_sql(state, &request.connection_id, "", "", &sql).await?;
         }
         Dialect::Mongodb => {
             return Err(AppError::unsupported(
@@ -206,6 +213,7 @@ pub async fn drop_user(state: &AppState, request: &DropDbUserRequest) -> AppResu
                 state,
                 &request.connection_id,
                 "",
+                "",
                 &format!(
                     "DROP USER '{}'@'{}'",
                     name.replace('\'', "''"),
@@ -223,6 +231,7 @@ pub async fn drop_user(state: &AppState, request: &DropDbUserRequest) -> AppResu
                 state,
                 &request.connection_id,
                 "",
+                "",
                 &format!("DROP ROLE {}", query::quote_ident(profile.dialect, name)),
             )
             .await
@@ -235,7 +244,7 @@ pub async fn drop_user(state: &AppState, request: &DropDbUserRequest) -> AppResu
 
 pub async fn grants(state: &AppState, request: &GrantsRequest) -> AppResult<Vec<GrantEntry>> {
     let profile = db::profile(state, &request.connection_id)?;
-    let kind = db::pool_for(state, &request.connection_id).await?;
+    let kind = db::pool_for(state, &request.connection_id, None).await?;
     match (kind, profile.dialect) {
         (PoolKind::MySql(pool), _) => {
             use sqlx::Row;
@@ -311,6 +320,7 @@ pub async fn set_privilege(
             run_sql(
                 state,
                 &request.connection_id,
+                &request.database,
                 "",
                 &format!(
                     "{verb} {privilege} ON {scope} {} '{}'@'{}'",
@@ -330,7 +340,10 @@ pub async fn set_privilege(
             let scope = match request.table.as_deref().filter(|table| !table.trim().is_empty()) {
                 Some(table) => format!(
                     "TABLE {}.{}",
-                    query::quote_ident(profile.dialect, &request.database),
+                    query::quote_ident(
+                        profile.dialect,
+                        request.schema.as_deref().unwrap_or("public")
+                    ),
                     query::quote_ident(profile.dialect, table)
                 ),
                 None => format!(
@@ -342,7 +355,8 @@ pub async fn set_privilege(
             run_sql(
                 state,
                 &request.connection_id,
-                "",
+                &request.database,
+                request.schema.as_deref().unwrap_or("public"),
                 &format!(
                     "{verb} {privilege} ON {scope} {} {role}",
                     if grant { "TO" } else { "FROM" }

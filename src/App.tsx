@@ -66,7 +66,12 @@ function App() {
       activeTab.kind !== "mongo-collection"
         ? activeTab.database
         : null;
-    void openQueryTab(connectionId, database, "");
+    const schema =
+      activeTab?.connectionId === connectionId &&
+      activeTab.kind !== "mongo-collection"
+        ? activeTab.schema
+        : null;
+    void openQueryTab(connectionId, database, schema, "");
   }, [activeTab, notify, openQueryTab, profiles, runtimes]);
 
   useEffect(() => {

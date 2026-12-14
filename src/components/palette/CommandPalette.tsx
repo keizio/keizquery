@@ -46,6 +46,7 @@ export function CommandPalette() {
     terminalOpen,
     setTerminalOpen,
     defaultDatabase,
+    defaultSchema,
     appInfo,
   } = useApp();
   const { notify } = useToast();
@@ -93,6 +94,16 @@ export function CommandPalette() {
         : queryProfile
           ? defaultDatabase(queryProfile.id)
           : null;
+    const querySchema =
+      queryProfile && queryDb
+        ? activeTab?.connectionId === queryProfile.id &&
+          activeTab.kind !== "mongo-collection"
+          ? activeTab.schema
+          : defaultSchema(queryProfile.id, queryDb)
+        : null;
+    const activeSchema = activeConnectionId && activeDb
+      ? defaultSchema(activeConnectionId, activeDb)
+      : null;
 
     list.push({
       id: "new-query",
@@ -106,7 +117,7 @@ export function CommandPalette() {
           notify("Add a SQL connection first; MongoDB uses collection tabs.", "info");
           return;
         }
-        void openQueryTab(queryProfile.id, queryDb, "");
+        void openQueryTab(queryProfile.id, queryDb, querySchema, "");
       },
     });
     list.push({
@@ -141,7 +152,7 @@ export function CommandPalette() {
         group: "Create",
         icon: <PencilRuler size={14} />,
         keywords: "create ddl",
-        run: () => void openDesigner(activeConnectionId, activeDb, null),
+        run: () => void openDesigner(activeConnectionId, activeDb, activeSchema ?? activeDb, null),
       });
     }
     list.push({
@@ -179,33 +190,37 @@ export function CommandPalette() {
         });
       }
       if (runtime?.status === "connected") {
-        for (const namespace of runtime.namespaces) {
-          const db = namespace.name;
-          if (namespace.loaded) {
-            for (const object of namespace.objects) {
-              list.push({
-                id: `open-${profile.id}-${db}-${object.kind}-${object.name}`,
-                label: `${object.name}`,
-                hint: `${profile.name} / ${db}`,
-                group: object.kind === "collection" ? "Collections" : "Tables",
-                icon:
-                  object.kind === "collection" ? (
-                    <Braces size={14} />
-                  ) : (
-                    <Table2 size={14} />
-                  ),
-                keywords: `${profile.name} ${db} ${object.kind}`,
-                run: () =>
-                  void (object.kind === "collection"
-                    ? openMongoCollection(profile.id, db, object.name)
-                    : openTableData(
-                        profile.id,
-                        db,
-                        object.name,
-                        object.kind === "view" ? "view" : "table",
-                      )),
-              });
-            }
+        const schemas = runtime.namespaces.flatMap((entry) =>
+          entry.children.length > 0
+            ? entry.children.map((child) => ({ database: entry.name, schema: child }))
+            : [{ database: entry.name, schema: entry }],
+        );
+        for (const { database: db, schema } of schemas) {
+          for (const object of schema.objects) {
+            const qualified = schema.name === db ? db : `${db}.${schema.name}`;
+            list.push({
+              id: `open-${profile.id}-${db}-${schema.name}-${object.kind}-${object.name}`,
+              label: `${object.name}`,
+              hint: `${profile.name} / ${qualified}`,
+              group: object.kind === "collection" ? "Collections" : "Tables",
+              icon:
+                object.kind === "collection" ? (
+                  <Braces size={14} />
+                ) : (
+                  <Table2 size={14} />
+                ),
+              keywords: `${profile.name} ${db} ${schema.name} ${object.kind}`,
+              run: () =>
+                void (object.kind === "collection"
+                  ? openMongoCollection(profile.id, db, object.name)
+                  : openTableData(
+                      profile.id,
+                      db,
+                      schema.name,
+                      object.name,
+                      object.kind === "view" ? "view" : "table",
+                    )),
+            });
           }
         }
       }
@@ -231,6 +246,7 @@ export function CommandPalette() {
     appInfo,
     connect,
     defaultDatabase,
+    defaultSchema,
     notify,
     openDesigner,
     openMongoCollection,

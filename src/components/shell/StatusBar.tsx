@@ -51,13 +51,13 @@ export function StatusBar() {
             <span className="status-sep">·</span>
             <span className="status-muted">
               {activeTab.kind === "query"
-                ? `query · ${activeTab.database}`
+                ? `query · ${activeTab.schema === activeTab.database ? activeTab.database : `${activeTab.database}.${activeTab.schema}`}`
                 : activeTab.kind === "table-data"
-                  ? `data · ${activeTab.database}.${activeTab.table}`
+                  ? `data · ${activeTab.schema === activeTab.database ? activeTab.database : `${activeTab.database}.${activeTab.schema}`}.${activeTab.table}`
                   : activeTab.kind === "designer"
-                    ? `designer · ${activeTab.database}`
+                    ? `designer · ${activeTab.schema === activeTab.database ? activeTab.database : `${activeTab.database}.${activeTab.schema}`}`
                     : activeTab.kind === "er-diagram"
-                      ? `relationships · ${activeTab.database}`
+                      ? `relationships · ${activeTab.schema === activeTab.database ? activeTab.database : `${activeTab.database}.${activeTab.schema}`}`
                       : `documents · ${activeTab.database}.${activeTab.collection}`}
             </span>
           </>

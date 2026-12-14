@@ -18,9 +18,51 @@ pub enum PoolKind {
     Mongo(mongodb::Client),
 }
 
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+pub struct PoolKey {
+    pub connection_id: String,
+    pub database: String,
+}
+
 pub struct PoolEntry {
     pub kind: PoolKind,
     pub last_used: Instant,
+}
+
+fn database_key(profile: &ConnectionProfile, database: Option<&str>) -> String {
+    match profile.dialect {
+        Dialect::Postgres => database
+            .filter(|value| !value.trim().is_empty())
+            .map(str::to_string)
+            .or_else(|| profile.database.clone())
+            .unwrap_or_else(|| "postgres".to_string()),
+        _ => String::new(),
+    }
+}
+
+async fn prune_expired(state: &AppState) {
+    let entries = {
+        let mut pools = state.pools.lock().unwrap_or_else(|e| e.into_inner());
+        let keys: Vec<PoolKey> = pools
+            .iter()
+            .filter(|(_, entry)| entry.last_used.elapsed() >= IDLE_TTL)
+            .map(|(key, _)| key.clone())
+            .collect();
+        keys.into_iter()
+            .filter_map(|key| pools.remove(&key))
+            .collect::<Vec<_>>()
+    };
+    for entry in entries {
+        close_entry(entry).await;
+    }
+}
+
+async fn close_entry(entry: PoolEntry) {
+    match entry.kind {
+        PoolKind::MySql(pool) => pool.close().await,
+        PoolKind::Pg(pool) => pool.close().await,
+        PoolKind::Mongo(_) => {}
+    }
 }
 
 pub fn profile(state: &AppState, id: &str) -> AppResult<ConnectionProfile> {
@@ -30,31 +72,58 @@ pub fn profile(state: &AppState, id: &str) -> AppResult<ConnectionProfile> {
         .ok_or_else(|| AppError::not_found(format!("Connection {id} not found.")))
 }
 
-pub async fn pool_for(state: &AppState, id: &str) -> AppResult<PoolKind> {
+pub async fn pool_for(
+    state: &AppState,
+    id: &str,
+    database: Option<&str>,
+) -> AppResult<PoolKind> {
+    prune_expired(state).await;
+    let profile = profile(state, id)?;
+    let database = database_key(&profile, database);
+    let key = PoolKey {
+        connection_id: id.to_string(),
+        database: database.clone(),
+    };
     {
         let mut pools = state.pools.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = pools.get_mut(id) {
-            if entry.last_used.elapsed() < IDLE_TTL {
-                entry.last_used = Instant::now();
-                return Ok(entry.kind.clone());
-            }
-            pools.remove(id);
+        if let Some(entry) = pools.get_mut(&key) {
+            entry.last_used = Instant::now();
+            return Ok(entry.kind.clone());
         }
     }
 
-    let profile = profile(state, id)?;
     let password = crate::profiles::password_async(id).await;
     let (host, port) = endpoint_for(state, &profile).await?;
-    let kind = build_pool_at(&profile, password.as_deref(), &host, port).await?;
+    let database_arg = if database.is_empty() {
+        None
+    } else {
+        Some(database.as_str())
+    };
+    let kind =
+        build_pool_at(&profile, password.as_deref(), &host, port, database_arg).await?;
     let mut pools = state.pools.lock().unwrap_or_else(|e| e.into_inner());
     pools.insert(
-        id.to_string(),
+        key,
         PoolEntry {
             kind: kind.clone(),
             last_used: Instant::now(),
         },
     );
     Ok(kind)
+}
+
+pub async fn close_pool(state: &AppState, id: &str, database: &str) {
+    let key = PoolKey {
+        connection_id: id.to_string(),
+        database: database.to_string(),
+    };
+    let entry = {
+        let mut pools = state.pools.lock().unwrap_or_else(|e| e.into_inner());
+        pools.remove(&key)
+    };
+    if let Some(entry) = entry {
+        close_entry(entry).await;
+    }
 }
 
 /// Resolve where the driver should connect. With SSH enabled this is the local
@@ -73,16 +142,19 @@ pub async fn endpoint_for(
 }
 
 pub async fn drop_pool(state: &AppState, id: &str) {
-    let entry = {
+    let entries = {
         let mut pools = state.pools.lock().unwrap_or_else(|e| e.into_inner());
-        pools.remove(id)
+        let keys: Vec<PoolKey> = pools
+            .keys()
+            .filter(|key| key.connection_id == id)
+            .cloned()
+            .collect();
+        keys.into_iter()
+            .filter_map(|key| pools.remove(&key))
+            .collect::<Vec<_>>()
     };
-    if let Some(entry) = entry {
-        match entry.kind {
-            PoolKind::MySql(pool) => pool.close().await,
-            PoolKind::Pg(pool) => pool.close().await,
-            PoolKind::Mongo(_) => {}
-        }
+    for entry in entries {
+        close_entry(entry).await;
     }
 }
 
@@ -208,7 +280,7 @@ pub async fn build_pool(
     profile: &ConnectionProfile,
     password: Option<&str>,
 ) -> AppResult<PoolKind> {
-    build_pool_at(profile, password, &profile.host, profile.port).await
+    build_pool_at(profile, password, &profile.host, profile.port, None).await
 }
 
 pub async fn build_pool_at(
@@ -216,6 +288,7 @@ pub async fn build_pool_at(
     password: Option<&str>,
     host: &str,
     port: u16,
+    database: Option<&str>,
 ) -> AppResult<PoolKind> {
     match profile.dialect {
         Dialect::Mysql | Dialect::Mariadb => {
@@ -248,10 +321,6 @@ pub async fn build_pool_at(
             Ok(PoolKind::MySql(pool))
         }
         Dialect::Postgres => {
-            let db = profile
-                .database
-                .clone()
-                .unwrap_or_else(|| "postgres".to_string());
             let mut opts = match profile.connection_string.as_deref() {
                 Some(uri) if !uri.trim().is_empty() => PgConnectOptions::from_str(uri)
                     .map_err(|err| {
@@ -261,15 +330,21 @@ pub async fn build_pool_at(
                     .host(host)
                     .port(port)
                     .username(&profile.username)
-                    .database(&db)
+                    .database(
+                        database
+                            .or(profile.database.as_deref())
+                            .unwrap_or("postgres"),
+                    )
                     .ssl_mode(pg_ssl(profile.ssl)),
             };
             opts = opts.host(host).port(port);
             if let Some(pw) = password {
                 opts = opts.password(pw);
             }
-            if let Some(db) = &profile.database {
+            if let Some(db) = database.or(profile.database.as_deref()) {
                 opts = opts.database(db);
+            } else if profile.connection_string.is_none() {
+                opts = opts.database("postgres");
             }
             opts = opts.disable_statement_logging();
             let pool = PgPoolOptions::new()
@@ -331,10 +406,10 @@ pub async fn list_databases(kind: &PoolKind) -> AppResult<Vec<String>> {
         }
         PoolKind::Pg(pool) => {
             let rows = sqlx::query(
-                "SELECT schema_name FROM information_schema.schemata \
-                 WHERE schema_name <> 'information_schema' \
-                   AND schema_name NOT LIKE 'pg\\_%' \
-                 ORDER BY schema_name",
+                "SELECT datname FROM pg_catalog.pg_database \
+                 WHERE datallowconn AND NOT datistemplate \
+                   AND has_database_privilege(datname, 'CONNECT') \
+                 ORDER BY datname",
             )
             .fetch_all(pool)
             .await?;
@@ -349,6 +424,33 @@ pub async fn list_databases(kind: &PoolKind) -> AppResult<Vec<String>> {
             Ok(names)
         }
     }
+}
+
+pub async fn list_schemas(
+    state: &AppState,
+    id: &str,
+    database: &str,
+) -> AppResult<Vec<String>> {
+    let profile = profile(state, id)?;
+    if profile.dialect != Dialect::Postgres {
+        return Ok(vec![]);
+    }
+    let kind = pool_for(state, id, Some(database)).await?;
+    let PoolKind::Pg(pool) = kind else {
+        return Err(AppError::unsupported("PostgreSQL pool expected."));
+    };
+    let rows = sqlx::query(
+        "SELECT schema_name FROM information_schema.schemata \
+         WHERE schema_name <> 'information_schema' \
+           AND schema_name NOT LIKE 'pg\\_%' \
+         ORDER BY schema_name",
+    )
+    .fetch_all(&pool)
+    .await?;
+    Ok(rows
+        .iter()
+        .filter_map(|r| r.try_get::<String, _>(0).ok())
+        .collect())
 }
 
 pub async fn describe(kind: &PoolKind, dial: Dialect) -> AppResult<ConnectionInfo> {
@@ -369,7 +471,7 @@ pub async fn describe(kind: &PoolKind, dial: Dialect) -> AppResult<ConnectionInf
 
 pub async fn connection_info(state: &AppState, id: &str) -> AppResult<ConnectionInfo> {
     let profile = profile(state, id)?;
-    let kind = pool_for(state, id).await?;
+    let kind = pool_for(state, id, None).await?;
     describe(&kind, profile.dialect).await
 }
 

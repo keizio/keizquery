@@ -88,12 +88,13 @@ async fn table_names(
     state: &AppState,
     connection_id: &str,
     database: &str,
+    schema: &str,
     requested: Option<&[String]>,
 ) -> AppResult<Vec<String>> {
     if let Some(requested) = requested.filter(|tables| !tables.is_empty()) {
         return Ok(requested.to_vec());
     }
-    let objects = schema::list_objects(state, connection_id, database).await?;
+    let objects = schema::list_objects(state, connection_id, database, schema).await?;
     let mut names: Vec<String> = objects
         .into_iter()
         .filter(|object| object.kind == "table")
@@ -107,13 +108,14 @@ async fn schema_sql(
     state: &AppState,
     profile: &ConnectionProfile,
     database: &str,
+    schema: &str,
     table: &str,
     warnings: &mut Vec<String>,
 ) -> AppResult<Vec<String>> {
-    let target = query::qualify(profile.dialect, database, table);
+    let target = query::qualify(profile.dialect, schema, table);
     match profile.dialect {
         Dialect::Mysql | Dialect::Mariadb => {
-            let kind = db::pool_for(state, &profile.id).await?;
+            let kind = db::pool_for(state, &profile.id, Some(database)).await?;
             let PoolKind::MySql(pool) = kind else {
                 return Err(AppError::unsupported("MySQL pool expected."));
             };
@@ -127,9 +129,10 @@ async fn schema_sql(
             Ok(vec![format!("DROP TABLE IF EXISTS {target}"), create])
         }
         _ => {
-            let schema = schema::get_table_schema(state, &profile.id, database, table).await?;
-            let design = design_from(&schema, profile.dialect);
-            let preview = ddl::build_ddl(profile.dialect, database, &design, None)?;
+            let table_schema =
+                schema::get_table_schema(state, &profile.id, database, schema, table).await?;
+            let design = design_from(&table_schema, profile.dialect);
+            let preview = ddl::build_ddl(profile.dialect, schema, &design, None)?;
             warnings.extend(preview.warnings);
             let mut statements = vec![format!("DROP TABLE IF EXISTS {target}")];
             statements.extend(preview.statements);
@@ -205,15 +208,17 @@ pub async fn backup(state: &AppState, request: &BackupRequest) -> AppResult<Back
         state,
         &request.connection_id,
         &request.database,
+        &request.schema,
         request.tables.as_deref(),
     )
     .await?;
 
     writeln!(
         out,
-        "-- keizquery backup\n-- connection: {}\n-- database: {}\n-- engine: {}\n-- created: {}\n",
+        "-- keizquery backup\n-- connection: {}\n-- database: {}\n-- schema: {}\n-- engine: {}\n-- created: {}\n",
         profile.name,
-        profile.database.as_deref().unwrap_or(&request.database),
+        request.database,
+        request.schema,
         profile.dialect.label(),
         chrono::Utc::now().to_rfc3339()
     )
@@ -221,15 +226,28 @@ pub async fn backup(state: &AppState, request: &BackupRequest) -> AppResult<Back
 
     for table in &tables {
         if request.include_schema {
-            for statement in
-                schema_sql(state, &profile, &request.database, table, &mut warnings).await?
+            for statement in schema_sql(
+                state,
+                &profile,
+                &request.database,
+                &request.schema,
+                table,
+                &mut warnings,
+            )
+            .await?
             {
                 writeln!(out, "{statement};\n").map_err(|err| AppError::new("io", err.to_string()))?;
             }
         }
         if request.include_data {
-            let schema =
-                schema::get_table_schema(state, &profile.id, &request.database, table).await?;
+            let schema = schema::get_table_schema(
+                state,
+                &profile.id,
+                &request.database,
+                &request.schema,
+                table,
+            )
+            .await?;
             let columns: Vec<String> = schema
                 .columns
                 .iter()
@@ -250,6 +268,7 @@ pub async fn backup(state: &AppState, request: &BackupRequest) -> AppResult<Back
                     state,
                     &request.connection_id,
                     &request.database,
+                    &request.schema,
                     table,
                     RowQuery {
                         limit: PAGE,
@@ -266,7 +285,7 @@ pub async fn backup(state: &AppState, request: &BackupRequest) -> AppResult<Back
                 write_inserts(
                     &mut out,
                     profile.dialect,
-                    &request.database,
+                    &request.schema,
                     table,
                     &columns,
                     &page.rows,
@@ -321,8 +340,15 @@ pub async fn restore(state: &AppState, request: &RestoreRequest) -> AppResult<Re
         if statement.trim().is_empty() {
             continue;
         }
-        match query::execute(state, &request.connection_id, &request.database, statement, None)
-            .await
+        match query::execute(
+            state,
+            &request.connection_id,
+            &request.database,
+            &request.schema,
+            statement,
+            None,
+        )
+        .await
         {
             Ok(_) => count += 1,
             Err(err) => {

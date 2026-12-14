@@ -32,10 +32,12 @@ const PRIVILEGES = [
 export function UsersDialog({
   connectionId,
   database,
+  schema,
   onClose,
 }: {
   connectionId: string;
   database: string;
+  schema: string;
   onClose: () => void;
 }) {
   const { profiles } = useApp();
@@ -52,6 +54,7 @@ export function UsersDialog({
   const [superuser, setSuperuser] = useState(false);
   const [privilege, setPrivilege] = useState("SELECT");
   const [grantDatabase, setGrantDatabase] = useState(database);
+  const [grantSchema, setGrantSchema] = useState(schema || "public");
   const [grantTable, setGrantTable] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -139,6 +142,7 @@ export function UsersDialog({
         host: selected.host,
         privilege,
         database: grantDatabase.trim(),
+        schema: postgres ? grantSchema.trim() || "public" : null,
         table: grantTable.trim() || null,
       };
       if (grant) await grantPrivilege(request);
@@ -292,6 +296,17 @@ export function UsersDialog({
                         onChange={(event) => setGrantDatabase(event.target.value)}
                       />
                     </label>
+                    {postgres ? (
+                      <label className="field">
+                        <span className="field-label">Schema</span>
+                        <input
+                          className="input mono"
+                          value={grantSchema}
+                          onChange={(event) => setGrantSchema(event.target.value)}
+                          placeholder="public"
+                        />
+                      </label>
+                    ) : null}
                     <label className="field">
                       <span className="field-label">Table (optional)</span>
                       <input

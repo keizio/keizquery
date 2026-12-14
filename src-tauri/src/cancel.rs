@@ -109,7 +109,7 @@ async fn run_cancel(
     let Some(handle) = wait_for_handle(state, query_id).await else {
         return Ok(CancelResult { requested: false });
     };
-    let kind = db::pool_for(state, &handle.connection_id).await?;
+    let kind = db::pool_for(state, &handle.connection_id, None).await?;
     match (kind, handle.backend) {
         (PoolKind::MySql(pool), BackendRef::MySql(id)) => {
             let sql = if terminate {

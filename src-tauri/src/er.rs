@@ -14,6 +14,7 @@ pub async fn graph(
     state: &AppState,
     connection_id: &str,
     database: &str,
+    schema: &str,
 ) -> AppResult<SchemaGraph> {
     let profile = db::profile(state, connection_id)?;
     if !profile.dialect.is_sql() {
@@ -21,7 +22,7 @@ pub async fn graph(
             "Relationship diagrams are available for SQL connections only.",
         ));
     }
-    let objects = schema::list_objects(state, connection_id, database).await?;
+    let objects = schema::list_objects(state, connection_id, database, schema).await?;
     let mut names: Vec<String> = objects
         .into_iter()
         .filter(|object| object.kind == "table")
@@ -34,7 +35,7 @@ pub async fn graph(
     let mut tables = Vec::new();
     let mut relationships = Vec::new();
     for name in &names {
-        let table = schema::get_table_schema(state, connection_id, database, name).await?;
+        let table = schema::get_table_schema(state, connection_id, database, schema, name).await?;
         tables.push(GraphTable {
             name: table.name.clone(),
             columns: table
@@ -70,8 +71,9 @@ pub async fn get_schema_graph(
     state: State<'_, AppState>,
     id: String,
     database: String,
+    schema: String,
 ) -> AppResult<SchemaGraph> {
-    graph(&state, &id, &database).await
+    graph(&state, &id, &database, &schema).await
 }
 
 #[cfg(test)]

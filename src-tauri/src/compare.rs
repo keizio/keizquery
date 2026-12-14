@@ -28,6 +28,7 @@ pub enum StoredDiff {
     Rows {
         connection_id: String,
         database: String,
+        schema: String,
         table: String,
         dialect: Dialect,
         columns: Vec<String>,
@@ -91,12 +92,13 @@ async fn collect(
     state: &AppState,
     connection_id: &str,
     database: &str,
+    schema: &str,
     table: &str,
     key_columns: &[String],
     max_rows: u32,
 ) -> AppResult<TableData> {
     let table_schema =
-        schema::get_table_schema(state, connection_id, database, table).await?;
+        schema::get_table_schema(state, connection_id, database, schema, table).await?;
     let columns: Vec<String> = table_schema
         .columns
         .iter()
@@ -134,6 +136,7 @@ async fn collect(
             state,
             connection_id,
             database,
+            schema,
             table,
             RowQuery {
                 limit: want,
@@ -186,6 +189,7 @@ async fn compare_rows(
         state,
         &request.source_connection_id,
         &request.source_database,
+        &request.source_schema,
         &request.source_table,
     )
     .await?;
@@ -193,6 +197,7 @@ async fn compare_rows(
         state,
         &request.target_connection_id,
         &request.target_database,
+        &request.target_schema,
         &request.target_table,
     )
     .await?;
@@ -255,6 +260,7 @@ async fn compare_rows(
         state,
         &request.source_connection_id,
         &request.source_database,
+        &request.source_schema,
         &request.source_table,
         &key_columns,
         max_rows,
@@ -264,6 +270,7 @@ async fn compare_rows(
         state,
         &request.target_connection_id,
         &request.target_database,
+        &request.target_schema,
         &request.target_table,
         &key_columns,
         max_rows,
@@ -364,6 +371,7 @@ async fn compare_rows(
     let stored = StoredDiff::Rows {
         connection_id: request.target_connection_id.clone(),
         database: request.target_database.clone(),
+        schema: request.target_schema.clone(),
         table: request.target_table.clone(),
         dialect: target.dialect,
         columns,
@@ -452,12 +460,14 @@ async fn compare_schema_inner(
         state,
         &request.source_connection_id,
         &request.source_database,
+        &request.source_schema,
     )
     .await?;
     let right = schema::list_objects(
         state,
         &request.target_connection_id,
         &request.target_database,
+        &request.target_schema,
     )
     .await?;
     let left_tables: BTreeSet<String> = left
@@ -485,6 +495,7 @@ async fn compare_schema_inner(
                 state,
                 &request.source_connection_id,
                 &request.source_database,
+                &request.source_schema,
                 &name,
             )
             .await?;
@@ -492,13 +503,14 @@ async fn compare_schema_inner(
                 state,
                 &request.target_connection_id,
                 &request.target_database,
+                &request.target_schema,
                 &name,
             )
             .await?;
             let design = design_from(&source_schema, source.dialect);
             let preview = ddl::build_ddl(
                 target.dialect,
-                &request.target_database,
+                &request.target_schema,
                 &design,
                 Some(&target_schema),
             )?;
@@ -510,13 +522,14 @@ async fn compare_schema_inner(
                 state,
                 &request.source_connection_id,
                 &request.source_database,
+                &request.source_schema,
                 &name,
             )
             .await?;
             let design = design_from(&source_schema, source.dialect);
             let preview = ddl::build_ddl(
                 target.dialect,
-                &request.target_database,
+                &request.target_schema,
                 &design,
                 None,
             )?;
@@ -530,7 +543,7 @@ async fn compare_schema_inner(
         } else {
             table_statements.push(format!(
                 "DROP TABLE {}",
-                query::qualify(target.dialect, &request.target_database, &name)
+                query::qualify(target.dialect, &request.target_schema, &name)
             ));
             warnings.push("The target-only table will be dropped when this diff is applied.".into());
             status = "drop";
@@ -579,6 +592,7 @@ pub async fn apply(state: &AppState, diff_id: &str) -> AppResult<DiffApplyResult
         StoredDiff::Rows {
             connection_id,
             database,
+            schema,
             table,
             dialect,
             columns,
@@ -589,6 +603,7 @@ pub async fn apply(state: &AppState, diff_id: &str) -> AppResult<DiffApplyResult
             state,
             &connection_id,
             &database,
+            &schema,
             &table,
             dialect,
             &columns,
@@ -599,9 +614,10 @@ pub async fn apply(state: &AppState, diff_id: &str) -> AppResult<DiffApplyResult
         .await,
         StoredDiff::Statements {
             connection_id,
+            database,
             statements,
             ..
-        } => apply_statements(state, &connection_id, &statements, diff_id).await,
+        } => apply_statements(state, &connection_id, &database, &statements, diff_id).await,
     }
 }
 
@@ -610,6 +626,7 @@ async fn apply_rows(
     state: &AppState,
     connection_id: &str,
     database: &str,
+    schema: &str,
     table: &str,
     dialect: Dialect,
     columns: &[String],
@@ -623,8 +640,8 @@ async fn apply_rows(
             "The target connection is read-only. Disable the read-only flag to apply the diff.",
         ));
     }
-    let kind = db::pool_for(state, connection_id).await?;
-    let target = query::qualify(dialect, database, table);
+    let kind = db::pool_for(state, connection_id, Some(database)).await?;
+    let target = query::qualify(dialect, schema, table);
     let mut statements = 0usize;
     let mut affected = 0u64;
     match kind {
@@ -748,6 +765,7 @@ fn row_sql(
 async fn apply_statements(
     state: &AppState,
     connection_id: &str,
+    database: &str,
     statements: &[String],
     diff_id: &str,
 ) -> AppResult<DiffApplyResult> {
@@ -757,7 +775,7 @@ async fn apply_statements(
             "The target connection is read-only. Disable the read-only flag to apply the diff.",
         ));
     }
-    let kind = db::pool_for(state, connection_id).await?;
+    let kind = db::pool_for(state, connection_id, Some(database)).await?;
     let mut affected = 0u64;
     match kind {
         PoolKind::MySql(pool) => {

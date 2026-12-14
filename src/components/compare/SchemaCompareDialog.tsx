@@ -20,10 +20,12 @@ function family(dialect: string): "mysql" | "postgres" | "mongodb" {
 export function SchemaCompareDialog({
   connectionId,
   database,
+  schema,
   onClose,
 }: {
   connectionId: string;
   database: string;
+  schema: string;
   onClose: () => void;
 }) {
   const { profiles } = useApp();
@@ -40,6 +42,7 @@ export function SchemaCompareDialog({
   );
   const [targetId, setTargetId] = useState(connectionId);
   const [targetDatabase, setTargetDatabase] = useState(database);
+  const [targetSchema, setTargetSchema] = useState(schema);
   const [running, setRunning] = useState(false);
   const [applying, setApplying] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -69,8 +72,10 @@ export function SchemaCompareDialog({
       const next = await compareSchema({
         sourceConnectionId: connectionId,
         sourceDatabase: database,
+        sourceSchema: schema,
         targetConnectionId: targetId,
         targetDatabase: targetDatabase.trim(),
+        targetSchema: targetSchema.trim() || targetDatabase.trim(),
       });
       setPreview(next);
     } catch (caught) {
@@ -102,7 +107,7 @@ export function SchemaCompareDialog({
     <>
       <Dialog
         title="Compare schema"
-        subtitle={`${database} → ${targetDatabase}`}
+        subtitle={`${schema === database ? database : `${database}.${schema}`} → ${targetSchema || targetDatabase}`}
         width={900}
         busy={running || applying}
         onClose={onClose}
@@ -155,6 +160,18 @@ export function SchemaCompareDialog({
               disabled={running}
             />
           </label>
+          {source?.dialect === "postgres" ? (
+            <label className="field">
+              <span className="field-label">Target schema</span>
+              <input
+                className="input mono"
+                value={targetSchema}
+                onChange={(event) => setTargetSchema(event.target.value)}
+                placeholder="public"
+                disabled={running}
+              />
+            </label>
+          ) : null}
           <label className="checkbox-field checkbox-inline">
             <input
               type="checkbox"
@@ -214,7 +231,7 @@ export function SchemaCompareDialog({
           busy={applying}
           message={
             <>
-              The target schema <strong>{targetDatabase}</strong> is changed in one
+              The target schema <strong>{targetSchema || targetDatabase}</strong> is changed in one
               transaction. Review the preview first; this cannot be undone automatically.
             </>
           }

@@ -24,7 +24,7 @@ async fn mongo_client(state: &AppState, connection_id: &str) -> AppResult<mongod
             "This command needs a MongoDB connection.",
         ));
     }
-    match db::pool_for(state, connection_id).await? {
+    match db::pool_for(state, connection_id, None).await? {
         PoolKind::Mongo(client) => Ok(client),
         _ => Err(AppError::validation(
             "This command needs a MongoDB connection.",

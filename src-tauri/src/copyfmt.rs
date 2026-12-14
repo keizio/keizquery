@@ -34,14 +34,14 @@ fn ensure_columns(columns: &[String]) -> AppResult<()> {
 
 pub fn render_sql(
     dialect: Dialect,
-    database: &str,
+    schema: &str,
     table: &str,
     mode: &str,
     columns: &[String],
     rows: &[Vec<Cell>],
     keys: &[String],
 ) -> AppResult<CopyTextResult> {
-    ensure_target(database, table)?;
+    ensure_target(schema, table)?;
     ensure_columns(columns)?;
     if rows.is_empty() {
         return Err(AppError::validation("Select at least one row."));
@@ -51,7 +51,7 @@ pub fn render_sql(
             "The selected rows do not match the copied columns.",
         ));
     }
-    let target = query::qualify(dialect, database, table);
+    let target = query::qualify(dialect, schema, table);
 
     match mode {
         "insert" => {
@@ -231,9 +231,14 @@ pub fn copy_sql(
             "Copy as SQL is available for SQL connections only.",
         ));
     }
+    let schema = if request.schema.trim().is_empty() {
+        &request.database
+    } else {
+        &request.schema
+    };
     render_sql(
         profile.dialect,
-        &request.database,
+        schema,
         &request.table,
         &request.mode,
         &request.columns,

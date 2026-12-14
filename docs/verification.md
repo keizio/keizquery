@@ -12,7 +12,7 @@ Time box: one session. This is a prototype, not a production release.
 | 1 | Bundle | **Partial** — `.app` bundles cleanly; DMG creation failed with an AppleScript/Finder timeout because the screen was locked. `pnpm tauri build --bundles app` is clean. |
 | 2 | MySQL live: connect, list, query, page, CRUD, DDL, export/import | **Pass** |
 | 2 | MariaDB live: same core path | **Pass** |
-| 2 | PostgreSQL live: connect, list schemas, query, CRUD, DDL identity/alter | **Pass** |
+| 2 | PostgreSQL live: connect, list databases/schemas, query, CRUD, DDL identity/alter | **Pass** |
 | 2 | MongoDB live: insert, find/filter/sort, update, delete, indexes, drop | **Pass** |
 | 3 | Desktop window completes one query end-to-end | **Pass** — connected "Demo MySQL" (127.0.0.1:13306), expanded `keizdb`, opened `keiz_demo` (3 rows in the grid at 23 ms), ran `SELECT name, qty FROM keiz_demo ORDER BY qty DESC` in a Query tab; result 3 rows in 2 ms. |
 
@@ -99,6 +99,23 @@ pnpm build
   contained the same URI with the password removed (`...://user@cluster/...`),
   and the password was read back from the keychain for the connection.
 
+## Increment: PostgreSQL multi-database browsing
+
+- Root cause: PostgreSQL was pinned to the profile's database and `list_databases`
+  actually queried `information_schema.schemata`. `pg_database` was never read.
+- Backend: `list_databases` now returns every directly connectable, non-template
+  `pg_database` the role can `CONNECT` to; new `list_schemas`, `create_schema` and
+  `drop_schema`; `create_database`/`drop_database` now run `CREATE/DROP DATABASE`
+  on PostgreSQL. Pools are keyed by `(connection, database)` and `execute_query`
+  sets `search_path` to the selected schema.
+- Frontend: the tree is `connection → database → schema → objects`; database and
+  schema menus are split; every tab, dialog and request carries both values.
+  MySQL/MariaDB/MongoDB stay one-level.
+- Verified: `pnpm build`, `cargo test --lib` (56 passed) and
+  `cargo test --lib smoke -- --ignored --nocapture` (9 passed, including the new
+  `smoke_postgres_multi_database`: create database, create schema and table,
+  insert/read, `current_schema() = app`, drop schema and database).
+
 ## Increment: database management parity (28 Nov)
 
 - New Rust commands `create_database` / `drop_database` for SQL connections and
@@ -106,7 +123,8 @@ pnpm build
   creates a schema; drop uses `DROP DATABASE` or `DROP SCHEMA ... CASCADE`.
   Read-only profiles are refused in Rust.
 - UI: `+` on the DATABASES/SCHEMAS header and a context-menu item for every
-  engine; PostgreSQL labels say schema; drop keeps the typed-name confirmation;
+  engine; PostgreSQL now creates databases and schemas as separate tree levels;
+  drop keeps the typed-name confirmation;
   system names (mysql, sys, information_schema, performance_schema, admin,
   config, local) are disabled with a reason.
 - Mongo index panel now has a working drop button (`_id_` disabled) and the

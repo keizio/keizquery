@@ -98,7 +98,7 @@ fn index_name(design: &TableDesign, idx: &IndexDesign) -> String {
     )
 }
 
-fn create_table_sql(dialect: Dialect, database: &str, d: &TableDesign) -> AppResult<Vec<String>> {
+fn create_table_sql(dialect: Dialect, schema: &str, d: &TableDesign) -> AppResult<Vec<String>> {
     if d.name.trim().is_empty() {
         return Err(AppError::validation("Table name is required."));
     }
@@ -118,7 +118,7 @@ fn create_table_sql(dialect: Dialect, database: &str, d: &TableDesign) -> AppRes
         }
     }
 
-    let target = qualify(dialect, database, &d.name);
+    let target = qualify(dialect, schema, &d.name);
     let mut defs: Vec<String> = Vec::new();
     for c in &d.columns {
         defs.push(column_sql(dialect, c)?);
@@ -236,7 +236,7 @@ fn create_table_sql(dialect: Dialect, database: &str, d: &TableDesign) -> AppRes
 
 fn alter_sql(
     dialect: Dialect,
-    database: &str,
+    schema: &str,
     d: &TableDesign,
     original: &TableSchema,
 ) -> AppResult<DdlPreview> {
@@ -244,7 +244,7 @@ fn alter_sql(
         .original_name
         .clone()
         .unwrap_or_else(|| d.name.clone());
-    let target = qualify(dialect, database, &original_name);
+    let target = qualify(dialect, schema, &original_name);
     let mut statements: Vec<String> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
 
@@ -473,7 +473,7 @@ fn alter_sql(
 
 pub fn build_ddl(
     dialect: Dialect,
-    database: &str,
+    schema: &str,
     design: &TableDesign,
     original: Option<&TableSchema>,
 ) -> AppResult<DdlPreview> {
@@ -484,10 +484,10 @@ pub fn build_ddl(
     }
     match original {
         None => Ok(DdlPreview {
-            statements: create_table_sql(dialect, database, design)?,
+            statements: create_table_sql(dialect, schema, design)?,
             warnings: vec![],
         }),
-        Some(schema) => alter_sql(dialect, database, design, schema),
+        Some(original) => alter_sql(dialect, schema, design, original),
     }
 }
 
@@ -495,22 +495,24 @@ pub async fn preview_design(
     state: &AppState,
     id: &str,
     database: &str,
+    schema: &str,
     design: &TableDesign,
 ) -> AppResult<DdlPreview> {
     let profile = db::profile(state, id)?;
     let original = match &design.original_name {
         Some(name) if !name.is_empty() => {
-            Some(schema::get_table_schema(state, id, database, name).await?)
+            Some(schema::get_table_schema(state, id, database, schema, name).await?)
         }
         _ => None,
     };
-    build_ddl(profile.dialect, database, design, original.as_ref())
+    build_ddl(profile.dialect, schema, design, original.as_ref())
 }
 
 pub async fn apply_design(
     state: &AppState,
     id: &str,
     database: &str,
+    schema: &str,
     design: &TableDesign,
 ) -> AppResult<DdlPreview> {
     let profile = db::profile(state, id)?;
@@ -519,8 +521,8 @@ pub async fn apply_design(
             "This connection is read-only. Disable the read-only flag to run writes.",
         ));
     }
-    let preview = preview_design(state, id, database, design).await?;
-    let kind = db::pool_for(state, id).await?;
+    let preview = preview_design(state, id, database, schema, design).await?;
+    let kind = db::pool_for(state, id, Some(database)).await?;
     let mut applied = 0usize;
     for st in &preview.statements {
         let res = match &kind {
@@ -547,9 +549,10 @@ pub async fn preview_table_design(
     state: State<'_, AppState>,
     id: String,
     database: String,
+    schema: String,
     design: TableDesign,
 ) -> AppResult<DdlPreview> {
-    preview_design(&state, &id, &database, &design).await
+    preview_design(&state, &id, &database, &schema, &design).await
 }
 
 #[tauri::command]
@@ -557,9 +560,10 @@ pub async fn apply_table_design(
     state: State<'_, AppState>,
     id: String,
     database: String,
+    schema: String,
     design: TableDesign,
 ) -> AppResult<DdlPreview> {
-    apply_design(&state, &id, &database, &design).await
+    apply_design(&state, &id, &database, &schema, &design).await
 }
 
 #[cfg(test)]

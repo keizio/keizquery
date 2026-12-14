@@ -39,7 +39,8 @@ as open work, not claimed.
 ## Deliberate scope limits
 
 - No SSH tunnel, XML/Excel, ER canvas, data sync, scheduler, user management.
-- PostgreSQL "database" in the UI means schema; the connected database is fixed.
+- PostgreSQL browsers every accessible database: `connection → database → schema
+  → objects`, with a lazy pool per database and `search_path` set per execution.
 - Table designer alters columns/indexes only; FKs are shown, not edited.
 - Import of CSV/JSON creates a table only with text/inferred numeric columns.
 - Terminal is a local PTY, not a remote shell.

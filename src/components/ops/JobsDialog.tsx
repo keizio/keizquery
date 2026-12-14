@@ -20,6 +20,7 @@ const EMPTY: ScheduledJob = {
   name: "",
   connectionId: "",
   database: "",
+  schema: "",
   sql: "",
   intervalMinutes: 60,
   enabled: true,
@@ -32,10 +33,12 @@ const EMPTY: ScheduledJob = {
 export function JobsDialog({
   connectionId,
   database,
+  schema,
   onClose,
 }: {
   connectionId: string;
   database: string;
+  schema: string;
   onClose: () => void;
 }) {
   const { profiles } = useApp();
@@ -46,6 +49,7 @@ export function JobsDialog({
     ...EMPTY,
     connectionId,
     database,
+    schema,
     name: "Scheduled query",
   });
   const [busy, setBusy] = useState(false);
@@ -103,7 +107,7 @@ export function JobsDialog({
     try {
       await deleteJob(job.id);
       if (draft.id === job.id) {
-        setDraft({ ...EMPTY, connectionId, database, name: "Scheduled query" });
+        setDraft({ ...EMPTY, connectionId, database, schema, name: "Scheduled query" });
       }
       await reload();
       notify(`Deleted “${job.name}”.`, "success");
@@ -154,7 +158,8 @@ export function JobsDialog({
                     <CalendarClock size={12} /> {job.name}
                   </span>
                   <span className="field-hint">
-                    every {job.intervalMinutes} min · {job.enabled ? "enabled" : "paused"}
+                    {job.database}
+                    {job.schema && job.schema !== job.database ? `.${job.schema}` : ""} • every {job.intervalMinutes} min · {job.enabled ? "enabled" : "paused"}
                     {job.lastRunAt ? ` · ran ${formatTime(job.lastRunAt)}` : ""}
                   </span>
                 </button>
@@ -229,6 +234,15 @@ export function JobsDialog({
                 className="input mono"
                 value={draft.database}
                 onChange={(event) => setDraft({ ...draft, database: event.target.value })}
+              />
+            </label>
+            <label className="field">
+              <span className="field-label">Schema (PostgreSQL)</span>
+              <input
+                className="input mono"
+                value={draft.schema}
+                onChange={(event) => setDraft({ ...draft, schema: event.target.value })}
+                placeholder="public"
               />
             </label>
           </div>

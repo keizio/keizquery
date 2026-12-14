@@ -353,6 +353,7 @@ pub struct DdlPreview {
 pub struct ExportRequest {
     pub connection_id: String,
     pub database: String,
+    pub schema: String,
     pub table: String,
     pub format: String,
     pub path: String,
@@ -374,6 +375,7 @@ pub struct ExportResult {
 pub struct ImportRequest {
     pub connection_id: String,
     pub database: String,
+    pub schema: String,
     pub table: String,
     pub format: String,
     pub path: String,
@@ -397,6 +399,7 @@ pub struct ImportResult {
 pub struct CopySqlRequest {
     pub connection_id: String,
     pub database: String,
+    pub schema: String,
     pub table: String,
     /// `insert` or `update`.
     pub mode: String,
@@ -498,9 +501,11 @@ pub struct AppInfo {
 pub struct TransferRequest {
     pub source_connection_id: String,
     pub source_database: String,
+    pub source_schema: String,
     pub source_table: String,
     pub target_connection_id: String,
     pub target_database: String,
+    pub target_schema: String,
     pub target_table: String,
     pub mode: String,
     pub create_table: bool,
@@ -535,9 +540,11 @@ pub struct CancelResult {
 pub struct CompareTableRequest {
     pub source_connection_id: String,
     pub source_database: String,
+    pub source_schema: String,
     pub source_table: String,
     pub target_connection_id: String,
     pub target_database: String,
+    pub target_schema: String,
     pub target_table: String,
     #[serde(default)]
     pub key_columns: Option<Vec<String>>,
@@ -577,8 +584,10 @@ pub struct RowDiffPreview {
 pub struct SchemaDiffRequest {
     pub source_connection_id: String,
     pub source_database: String,
+    pub source_schema: String,
     pub target_connection_id: String,
     pub target_database: String,
+    pub target_schema: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -610,6 +619,7 @@ pub struct DiffApplyResult {
 pub struct BackupRequest {
     pub connection_id: String,
     pub database: String,
+    pub schema: String,
     pub path: String,
     pub include_schema: bool,
     pub include_data: bool,
@@ -633,6 +643,7 @@ pub struct BackupResult {
 pub struct RestoreRequest {
     pub connection_id: String,
     pub database: String,
+    pub schema: String,
     pub path: String,
 }
 
@@ -652,6 +663,8 @@ pub struct ScheduledJob {
     pub name: String,
     pub connection_id: String,
     pub database: String,
+    #[serde(default)]
+    pub schema: String,
     pub sql: String,
     pub interval_minutes: u32,
     pub enabled: bool,
@@ -735,6 +748,8 @@ pub struct PrivilegeRequest {
     pub host: Option<String>,
     pub privilege: String,
     pub database: String,
+    #[serde(default)]
+    pub schema: Option<String>,
     #[serde(default)]
     pub table: Option<String>,
 }

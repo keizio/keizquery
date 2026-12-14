@@ -10,6 +10,7 @@ what the code and tests show, not a wish list.
 | Data transfer | Copy a table to another connection in the same dialect family (MySQL/MariaDB or PostgreSQL). Create target, append or truncate, per-row fallback, result summary. No cross-engine mapping yet. |
 | Explain plan | `Explain` button in the query editor: `EXPLAIN FORMAT=JSON` (MySQL/MariaDB) or `EXPLAIN (FORMAT JSON)` (PostgreSQL), rendered in the result grid. |
 | Database management | Create/drop databases, schemas (PostgreSQL) and Mongo databases; drop Mongo indexes. |
+| PostgreSQL multi-database browsing | The tree is `database → schema → objects`; every database the role can connect to is listed, and each gets a lazy pool. MySQL/MariaDB/MongoDB keep one level. |
 
 ## Still missing, highest value first
 

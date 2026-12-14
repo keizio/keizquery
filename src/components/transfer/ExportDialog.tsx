@@ -24,6 +24,7 @@ export interface QueryResultSource {
 interface Props {
   connectionId: string;
   database: string;
+  schema: string;
   table: string | null;
   result?: QueryResultSource | null;
   onClose: () => void;
@@ -41,7 +42,14 @@ function fileNameOf(path: string): string {
   return path.split(/[\\/]/).pop() ?? path;
 }
 
-export function ExportDialog({ connectionId, database, table, result, onClose }: Props) {
+export function ExportDialog({
+  connectionId,
+  database,
+  schema,
+  table,
+  result,
+  onClose,
+}: Props) {
   const { notify } = useToast();
   const isResult = Boolean(result);
   const [format, setFormat] = useState<TransferFormat>("csv");
@@ -127,6 +135,7 @@ export function ExportDialog({ connectionId, database, table, result, onClose }:
       const resultOut = await exportData({
         connectionId,
         database,
+        schema,
         table,
         format,
         path,
@@ -152,7 +161,7 @@ export function ExportDialog({ connectionId, database, table, result, onClose }:
       subtitle={
         result
           ? `${result.label} · ${formatCount(result.rows.length, "rows")} in this result`
-          : `${database}.${table ?? ""}`
+          : `${schema === database ? database : `${database}.${schema}`}.${table ?? ""}`
       }
       onClose={onClose}
       width={520}

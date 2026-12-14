@@ -213,6 +213,7 @@ export type TransferFormat = "csv" | "json" | "sql" | "xlsx" | "xml";
 export interface ExportRequest {
   connectionId: string;
   database: string;
+  schema: string;
   table: string;
   format: TransferFormat;
   path: string; // absolute, chosen with the dialog plugin
@@ -230,6 +231,7 @@ export interface ExportResult {
 export interface ImportRequest {
   connectionId: string;
   database: string;
+  schema: string;
   table: string;
   format: TransferFormat;
   path: string;
@@ -251,6 +253,7 @@ export type CopyMode = "insert" | "update";
 export interface CopySqlRequest {
   connectionId: string;
   database: string;
+  schema: string;
   table: string;
   mode: CopyMode;
   columns: string[];
@@ -274,9 +277,11 @@ export interface CopyTextResult {
 export interface TransferRequest {
   sourceConnectionId: string;
   sourceDatabase: string;
+  sourceSchema: string;
   sourceTable: string;
   targetConnectionId: string;
   targetDatabase: string;
+  targetSchema: string;
   targetTable: string;
   mode: "append" | "truncate";
   createTable: boolean;
@@ -298,9 +303,11 @@ export interface CancelResult {
 export interface CompareTableRequest {
   sourceConnectionId: string;
   sourceDatabase: string;
+  sourceSchema: string;
   sourceTable: string;
   targetConnectionId: string;
   targetDatabase: string;
+  targetSchema: string;
   targetTable: string;
   keyColumns?: string[] | null;
   maxRows: number;
@@ -330,8 +337,10 @@ export interface RowDiffPreview {
 export interface SchemaDiffRequest {
   sourceConnectionId: string;
   sourceDatabase: string;
+  sourceSchema: string;
   targetConnectionId: string;
   targetDatabase: string;
+  targetSchema: string;
 }
 
 export interface SchemaDiffTable {
@@ -355,6 +364,7 @@ export interface DiffApplyResult {
 export interface BackupRequest {
   connectionId: string;
   database: string;
+  schema: string;
   path: string;
   includeSchema: boolean;
   includeData: boolean;
@@ -373,6 +383,7 @@ export interface BackupResult {
 export interface RestoreRequest {
   connectionId: string;
   database: string;
+  schema: string;
   path: string;
 }
 
@@ -387,6 +398,7 @@ export interface ScheduledJob {
   name: string;
   connectionId: string;
   database: string;
+  schema: string;
   sql: string;
   intervalMinutes: number;
   enabled: boolean;
@@ -445,6 +457,7 @@ export interface PrivilegeRequest {
   host?: string | null;
   privilege: string;
   database: string;
+  schema?: string | null;
   table?: string | null;
 }
 
@@ -623,20 +636,50 @@ export function listDatabases(id: string): Promise<string[]> {
 
 /* ---------------------------------------------------------- objects/schema */
 
-export function listObjects(id: string, database: string): Promise<DbObject[]> {
-  return call<DbObject[]>("list_objects", { id, database });
+export function listSchemas(id: string, database: string): Promise<string[]> {
+  return call<string[]>("list_schemas", { id, database });
+}
+
+export function listObjects(
+  id: string,
+  database: string,
+  schema: string,
+): Promise<DbObject[]> {
+  return call<DbObject[]>("list_objects", { id, database, schema });
 }
 
 export function getTableSchema(
   id: string,
   database: string,
+  schema: string,
   table: string,
 ): Promise<TableSchema> {
-  return call<TableSchema>("get_table_schema", { id, database, table });
+  return call<TableSchema>("get_table_schema", { id, database, schema, table });
 }
 
-export function dropTable(id: string, database: string, table: string): Promise<void> {
-  return call<void>("drop_table", { id, database, table });
+export function dropTable(
+  id: string,
+  database: string,
+  schema: string,
+  table: string,
+): Promise<void> {
+  return call<void>("drop_table", { id, database, schema, table });
+}
+
+export function createSchema(
+  id: string,
+  database: string,
+  schema: string,
+): Promise<void> {
+  return call<void>("create_schema", { id, database, schema });
+}
+
+export function dropSchema(
+  id: string,
+  database: string,
+  schema: string,
+): Promise<void> {
+  return call<void>("drop_schema", { id, database, schema });
 }
 
 export function createDatabase(id: string, database: string): Promise<void> {
@@ -652,11 +695,12 @@ export function dropDatabase(id: string, database: string): Promise<void> {
 export function executeQuery(
   id: string,
   database: string,
+  schema: string,
   sql: string,
   limit?: number,
   queryId?: string | null,
 ): Promise<QueryResult> {
-  return call<QueryResult>("execute_query", { id, database, sql, limit, queryId });
+  return call<QueryResult>("execute_query", { id, database, schema, sql, limit, queryId });
 }
 
 export function cancelQuery(queryId: string): Promise<CancelResult> {
@@ -670,38 +714,42 @@ export function terminateQuery(queryId: string): Promise<CancelResult> {
 export function fetchRows(
   id: string,
   database: string,
+  schema: string,
   table: string,
   query: RowQuery,
 ): Promise<TablePage> {
-  return call<TablePage>("fetch_rows", { id, database, table, query });
+  return call<TablePage>("fetch_rows", { id, database, schema, table, query });
 }
 
 export function insertRow(
   id: string,
   database: string,
+  schema: string,
   table: string,
   values: Record<string, Cell>,
 ): Promise<WriteResult> {
-  return call<WriteResult>("insert_row", { id, database, table, values });
+  return call<WriteResult>("insert_row", { id, database, schema, table, values });
 }
 
 export function updateRow(
   id: string,
   database: string,
+  schema: string,
   table: string,
   values: Record<string, Cell>,
   key: Record<string, Cell>,
 ): Promise<WriteResult> {
-  return call<WriteResult>("update_row", { id, database, table, values, key });
+  return call<WriteResult>("update_row", { id, database, schema, table, values, key });
 }
 
 export function deleteRow(
   id: string,
   database: string,
+  schema: string,
   table: string,
   key: Record<string, Cell>,
 ): Promise<WriteResult> {
-  return call<WriteResult>("delete_row", { id, database, table, key });
+  return call<WriteResult>("delete_row", { id, database, schema, table, key });
 }
 
 /* ---------------------------------------------------------- table designer */
@@ -709,17 +757,19 @@ export function deleteRow(
 export function previewTableDesign(
   id: string,
   database: string,
+  schema: string,
   design: TableDesign,
 ): Promise<DdlPreview> {
-  return call<DdlPreview>("preview_table_design", { id, database, design });
+  return call<DdlPreview>("preview_table_design", { id, database, schema, design });
 }
 
 export function applyTableDesign(
   id: string,
   database: string,
+  schema: string,
   design: TableDesign,
 ): Promise<DdlPreview> {
-  return call<DdlPreview>("apply_table_design", { id, database, design });
+  return call<DdlPreview>("apply_table_design", { id, database, schema, design });
 }
 
 /* ----------------------------------------------------------- import/export */
@@ -810,8 +860,12 @@ export function revokePrivilege(request: PrivilegeRequest): Promise<void> {
 
 /* ------------------------------------------------------------ ER graph */
 
-export function getSchemaGraph(id: string, database: string): Promise<SchemaGraph> {
-  return call<SchemaGraph>("get_schema_graph", { id, database });
+export function getSchemaGraph(
+  id: string,
+  database: string,
+  schema: string,
+): Promise<SchemaGraph> {
+  return call<SchemaGraph>("get_schema_graph", { id, database, schema });
 }
 
 /* --------------------------------------------------------------- clipboard */

@@ -17,6 +17,7 @@ import { useToast } from "../ui/Toast";
 interface Props {
   connectionId: string;
   database: string;
+  schema: string;
   table: string | null;
   onClose: () => void;
 }
@@ -29,7 +30,13 @@ const FILTERS: Record<TransferFormat, { name: string; extensions: string[] }[]> 
   xml: [{ name: "XML", extensions: ["xml"] }],
 };
 
-export function ImportDialog({ connectionId, database, table, onClose }: Props) {
+export function ImportDialog({
+  connectionId,
+  database,
+  schema,
+  table,
+  onClose,
+}: Props) {
   const { reloadNamespace } = useApp();
   const { notify } = useToast();
   const [format, setFormat] = useState<TransferFormat>("csv");
@@ -81,6 +88,7 @@ export function ImportDialog({ connectionId, database, table, onClose }: Props) 
       const result = await importData({
         connectionId,
         database,
+        schema,
         table: target.trim(),
         format,
         path,
@@ -94,7 +102,7 @@ export function ImportDialog({ connectionId, database, table, onClose }: Props) 
         `Imported ${formatCount(result.inserted, "rows")} into ${target.trim()}.`,
         "success",
       );
-      await reloadNamespace(connectionId, database);
+      await reloadNamespace(connectionId, database, schema);
     } catch (err) {
       setError(toIpcError(err));
     } finally {
@@ -114,7 +122,7 @@ export function ImportDialog({ connectionId, database, table, onClose }: Props) 
     <>
       <Dialog
         title="Import data"
-        subtitle={`${database} · CSV, JSON or SQL`}
+        subtitle={`${schema === database ? database : `${database}.${schema}`} · CSV, JSON or SQL`}
         onClose={onClose}
         width={560}
         busy={busy}

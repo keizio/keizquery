@@ -171,7 +171,7 @@ export function DataTab({ tab }: { tab: TableDataDocTab }) {
   useEffect(() => {
     let alive = true;
     setSchemaLoading(true);
-    getTableSchema(tab.connectionId, tab.database, tab.table)
+    getTableSchema(tab.connectionId, tab.database, tab.schema, tab.table)
       .then((value) => {
         if (!alive) return;
         setSchema(value);
@@ -187,7 +187,7 @@ export function DataTab({ tab }: { tab: TableDataDocTab }) {
     return () => {
       alive = false;
     };
-  }, [tab.connectionId, tab.database, tab.table, schemaNonce]);
+  }, [tab.connectionId, tab.database, tab.schema, tab.table, schemaNonce]);
 
   const effectiveColumns = useMemo<ResultColumn[]>(() => {
     if (page) return page.columns;
@@ -209,7 +209,7 @@ export function DataTab({ tab }: { tab: TableDataDocTab }) {
     setLoading(true);
     setPageError(null);
     try {
-      const next = await fetchRows(tab.connectionId, tab.database, tab.table, {
+      const next = await fetchRows(tab.connectionId, tab.database, tab.schema, tab.table, {
         limit: pageSize,
         offset,
         orderBy: sort ? [sort] : [],
@@ -224,7 +224,7 @@ export function DataTab({ tab }: { tab: TableDataDocTab }) {
     } finally {
       if (token === requestToken.current) setLoading(false);
     }
-  }, [appliedFilters, offset, pageSize, sort, tab.connectionId, tab.database, tab.table]);
+  }, [appliedFilters, offset, pageSize, sort, tab.connectionId, tab.database, tab.schema, tab.table]);
 
   useEffect(() => {
     setEditing(null);
@@ -654,7 +654,7 @@ export function DataTab({ tab }: { tab: TableDataDocTab }) {
       for (const index of Array.from(deletes)) {
         const key = keyForRow(index);
         if (!key) throw new Error("A deleted row has no primary key value.");
-        await deleteRowCommand(tab.connectionId, tab.database, tab.table, key);
+        await deleteRowCommand(tab.connectionId, tab.database, tab.schema, tab.table, key);
         applied += 1;
         setDeletes((current) => {
           const next = new Set(current);
@@ -667,7 +667,7 @@ export function DataTab({ tab }: { tab: TableDataDocTab }) {
         const key = keyForRow(index);
         if (!key) throw new Error("An edited row has no primary key value.");
         if (Object.keys(values).length === 0) continue;
-        await updateRow(tab.connectionId, tab.database, tab.table, values, key);
+        await updateRow(tab.connectionId, tab.database, tab.schema, tab.table, values, key);
         applied += 1;
         setEdits((current) => {
           const next = { ...current };
@@ -676,14 +676,14 @@ export function DataTab({ tab }: { tab: TableDataDocTab }) {
         });
       }
       for (const insert of inserts) {
-        await insertRow(tab.connectionId, tab.database, tab.table, insert.values);
+        await insertRow(tab.connectionId, tab.database, tab.schema, tab.table, insert.values);
         applied += 1;
         setInserts((current) => current.filter((item) => item.id !== insert.id));
       }
       notify(`Applied ${applied} change${applied === 1 ? "" : "s"}.`, "success");
       clearStaging();
       setRefreshNonce((nonce) => nonce + 1);
-      await loadNamespace(tab.connectionId, tab.database, true);
+      await loadNamespace(tab.connectionId, tab.database, tab.schema, true);
     } catch (error) {
       const ipcError = toIpcError(error);
       setStale(true);
@@ -767,6 +767,7 @@ export function DataTab({ tab }: { tab: TableDataDocTab }) {
       const result = await copySql({
         connectionId: tab.connectionId,
         database: tab.database,
+        schema: tab.schema,
         table: tab.table,
         mode,
         columns,
@@ -980,7 +981,9 @@ export function DataTab({ tab }: { tab: TableDataDocTab }) {
         <span className="doc-context">
           <span className="doc-context-name">{profile?.name ?? "Missing connection"}</span>
           <span className="doc-context-sep">/</span>
-          <span className="mono">{tab.database}</span>
+          <span className="mono">
+                {tab.schema === tab.database ? tab.database : `${tab.database} / ${tab.schema}`}
+              </span>
           <span className="doc-context-sep">/</span>
           <span className="tree-name">{tab.table}</span>
           {isView ? <span className="mini-badge">VIEW</span> : null}
@@ -1449,7 +1452,7 @@ export function DataTab({ tab }: { tab: TableDataDocTab }) {
               {stagedSummary.inserts === 1 ? "" : "s"} and {stagedSummary.deletes} delete
               {stagedSummary.deletes === 1 ? "" : "s"} to{" "}
               <strong className="mono">
-                {tab.database}.{tab.table}
+                {tab.schema === tab.database ? tab.database : `${tab.database} / ${tab.schema}`}.{tab.table}
               </strong>
               . Updates and deletes are keyed by the primary key.
             </>
@@ -1485,6 +1488,7 @@ export function DataTab({ tab }: { tab: TableDataDocTab }) {
         <ExportDialog
           connectionId={tab.connectionId}
           database={tab.database}
+          schema={tab.schema}
           table={tab.table}
           onClose={() => setTransfer(null)}
         />
@@ -1494,6 +1498,7 @@ export function DataTab({ tab }: { tab: TableDataDocTab }) {
         <ImportDialog
           connectionId={tab.connectionId}
           database={tab.database}
+          schema={tab.schema}
           table={tab.table}
           onClose={() => {
             setTransfer(null);

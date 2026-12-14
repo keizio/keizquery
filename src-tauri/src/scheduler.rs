@@ -17,7 +17,7 @@ use crate::error::{AppError, AppResult};
 use crate::profiles;
 use crate::query;
 use crate::state::AppState;
-use crate::types::{JobRun, ScheduledJob};
+use crate::types::{Dialect, JobRun, ScheduledJob};
 
 const MAX_RUNS: usize = 200;
 const TICK: Duration = Duration::from_secs(30);
@@ -204,7 +204,28 @@ pub async fn run_job(state: &AppState, id: &str) -> AppResult<JobRun> {
         ));
     }
     let at = Utc::now().to_rfc3339();
-    let result = query::execute(state, &job.connection_id, &job.database, &job.sql, None).await;
+    let (database, schema) = if profile.dialect == Dialect::Postgres
+        && job.schema.trim().is_empty()
+    {
+        (
+            profile
+                .database
+                .clone()
+                .unwrap_or_else(|| "postgres".to_string()),
+            job.database.clone(),
+        )
+    } else {
+        (job.database.clone(), job.schema.clone())
+    };
+    let result = query::execute(
+        state,
+        &job.connection_id,
+        &database,
+        &schema,
+        &job.sql,
+        None,
+    )
+    .await;
     let run = match result {
         Ok(result) => {
             state
@@ -316,6 +337,7 @@ mod tests {
                 name: "nightly".into(),
                 connection_id: "c".into(),
                 database: "db".into(),
+                schema: "public".into(),
                 sql: "SELECT 1".into(),
                 interval_minutes: 5,
                 enabled: true,
@@ -332,6 +354,7 @@ mod tests {
                 name: String::new(),
                 connection_id: "c".into(),
                 database: "db".into(),
+                schema: "public".into(),
                 sql: "SELECT 1".into(),
                 interval_minutes: 5,
                 enabled: true,

@@ -14,9 +14,10 @@ pub async fn list_objects(
     state: &AppState,
     connection_id: &str,
     database: &str,
+    schema: &str,
 ) -> AppResult<Vec<DbObject>> {
     let profile = db::profile(state, connection_id)?;
-    let kind = db::pool_for(state, connection_id).await?;
+    let kind = db::pool_for(state, connection_id, Some(database)).await?;
     match kind {
         PoolKind::MySql(pool) => {
             let rows = sqlx::query(
@@ -60,7 +61,7 @@ pub async fn list_objects(
                 "SELECT table_name, table_type FROM information_schema.tables \
                  WHERE table_schema = $1 ORDER BY table_name",
             )
-            .bind(database)
+            .bind(schema)
             .fetch_all(&pool)
             .await?;
             Ok(rows
@@ -94,10 +95,11 @@ pub async fn get_table_schema(
     state: &AppState,
     connection_id: &str,
     database: &str,
+    schema: &str,
     table: &str,
 ) -> AppResult<TableSchema> {
     let profile = db::profile(state, connection_id)?;
-    let kind = db::pool_for(state, connection_id).await?;
+    let kind = db::pool_for(state, connection_id, Some(database)).await?;
     match kind {
         PoolKind::MySql(pool) => {
             let rows = sqlx::query(
@@ -225,7 +227,7 @@ pub async fn get_table_schema(
                  FROM information_schema.columns \
                  WHERE table_schema = $1 AND table_name = $2 ORDER BY ordinal_position",
             )
-            .bind(database)
+            .bind(schema)
             .bind(table)
             .fetch_all(&pool)
             .await?;
@@ -281,7 +283,7 @@ pub async fn get_table_schema(
                  WHERE tc.table_schema = $1 AND tc.table_name = $2 \
                    AND tc.constraint_type = 'PRIMARY KEY'",
             )
-            .bind(database)
+            .bind(schema)
             .bind(table)
             .fetch_all(&pool)
             .await?;
@@ -304,7 +306,7 @@ pub async fn get_table_schema(
                  WHERE n.nspname = $1 AND t.relname = $2 \
                  ORDER BY index_name, k.ord",
             )
-            .bind(database)
+            .bind(schema)
             .bind(table)
             .fetch_all(&pool)
             .await?;
@@ -336,7 +338,7 @@ pub async fn get_table_schema(
                  WHERE con.contype = 'f' AND n.nspname = $1 AND t.relname = $2 \
                  ORDER BY con.conname, k.ord",
             )
-            .bind(database)
+            .bind(schema)
             .bind(table)
             .fetch_all(&pool)
             .await?;
@@ -364,7 +366,7 @@ pub async fn get_table_schema(
             let comment: Option<String> = sqlx::query_scalar(
                 "SELECT obj_description((quote_ident($1) || '.' || quote_ident($2))::regclass, 'pg_class')",
             )
-            .bind(database)
+            .bind(schema)
             .bind(table)
             .fetch_optional(&pool)
             .await?
@@ -404,6 +406,7 @@ pub async fn drop_table(
     state: &AppState,
     connection_id: &str,
     database: &str,
+    schema: &str,
     table: &str,
 ) -> AppResult<()> {
     let profile = db::profile(state, connection_id)?;
@@ -417,8 +420,8 @@ pub async fn drop_table(
             "This connection is read-only. Disable the read-only flag to run writes.",
         ));
     }
-    let kind = db::pool_for(state, connection_id).await?;
-    let target = qualify(profile.dialect, database, table);
+    let kind = db::pool_for(state, connection_id, Some(database)).await?;
+    let target = qualify(profile.dialect, schema, table);
     let sql = format!("DROP TABLE {target}");
     match kind {
         PoolKind::MySql(pool) => {
@@ -432,21 +435,35 @@ pub async fn drop_table(
     Ok(())
 }
 
-fn valid_database_name(dialect: Dialect, raw: &str) -> AppResult<String> {
+fn valid_identifier(dialect: Dialect, raw: &str, label: &str) -> AppResult<String> {
     let name = raw.trim();
     if name.is_empty() {
-        return Err(AppError::validation("Database name is required."));
+        return Err(AppError::validation(format!("{label} name is required.")));
     }
     if name.chars().any(|c| c.is_control()) {
-        return Err(AppError::validation("Database name contains control characters."));
+        return Err(AppError::validation(format!(
+            "{label} name contains control characters."
+        )));
     }
     let limit = if dialect == Dialect::Postgres { 63 } else { 64 };
     if name.len() > limit {
         return Err(AppError::validation(format!(
-            "Database name must be at most {limit} bytes."
+            "{label} name must be at most {limit} bytes."
         )));
     }
     Ok(name.to_string())
+}
+
+fn valid_database_name(dialect: Dialect, raw: &str) -> AppResult<String> {
+    valid_identifier(dialect, raw, "Database")
+}
+
+fn valid_schema_name(dialect: Dialect, raw: &str) -> AppResult<String> {
+    valid_identifier(dialect, raw, "Schema")
+}
+
+fn is_system_schema(name: &str) -> bool {
+    name == "information_schema" || name.starts_with("pg_")
 }
 
 pub async fn create_database_impl(
@@ -466,13 +483,13 @@ pub async fn create_database_impl(
         ));
     }
     let name = valid_database_name(profile.dialect, database)?;
-    let kind = db::pool_for(state, connection_id).await?;
+    let kind = db::pool_for(state, connection_id, None).await?;
     let quoted = quote_ident(profile.dialect, &name);
     let sql = match profile.dialect {
         Dialect::Mysql | Dialect::Mariadb => {
             format!("CREATE DATABASE {quoted} DEFAULT CHARACTER SET utf8mb4")
         }
-        _ => format!("CREATE SCHEMA {quoted}"),
+        _ => format!("CREATE DATABASE {quoted}"),
     };
     match kind {
         PoolKind::MySql(pool) => {
@@ -503,23 +520,105 @@ pub async fn drop_database_impl(
         ));
     }
     let name = valid_database_name(profile.dialect, database)?;
-    let kind = db::pool_for(state, connection_id).await?;
     let quoted = quote_ident(profile.dialect, &name);
-    let sql = match profile.dialect {
-        Dialect::Mysql | Dialect::Mariadb => format!("DROP DATABASE {quoted}"),
-        // A schema is the PostgreSQL namespace for the same idea; CASCADE matches
-        // the destructive "drop database" contract shown in the UI.
-        _ => format!("DROP SCHEMA {quoted} CASCADE"),
-    };
+    if profile.dialect == Dialect::Postgres {
+        let kind = db::pool_for(state, connection_id, None).await?;
+        let databases = db::list_databases(&kind).await?;
+        let maintenance = match profile.database.as_deref() {
+            Some(db) if db != name => db.to_string(),
+            _ => databases
+                .iter()
+                .find(|db| db.as_str() != name)
+                .cloned()
+                .ok_or_else(|| {
+                    AppError::validation(
+                        "Cannot drop the only database this connection can reach.",
+                    )
+                })?,
+        };
+        db::close_pool(state, connection_id, &name).await;
+        let kind = db::pool_for(state, connection_id, Some(&maintenance)).await?;
+        let PoolKind::Pg(pool) = kind else {
+            return Err(AppError::unsupported("PostgreSQL pool expected."));
+        };
+        sqlx::query(&format!("DROP DATABASE {quoted}"))
+            .execute(&pool)
+            .await?;
+        return Ok(());
+    }
+    let sql = format!("DROP DATABASE {quoted}");
+    let kind = db::pool_for(state, connection_id, None).await?;
     match kind {
         PoolKind::MySql(pool) => {
             sqlx::query(&sql).execute(&pool).await?;
         }
-        PoolKind::Pg(pool) => {
-            sqlx::query(&sql).execute(&pool).await?;
-        }
+        PoolKind::Pg(_) => unreachable!(),
         PoolKind::Mongo(_) => unreachable!(),
     }
+    Ok(())
+}
+
+pub async fn create_schema_impl(
+    state: &AppState,
+    connection_id: &str,
+    database: &str,
+    schema: &str,
+) -> AppResult<()> {
+    let profile = db::profile(state, connection_id)?;
+    if profile.dialect != Dialect::Postgres {
+        return Err(AppError::unsupported(
+            "Schemas are available for PostgreSQL connections only.",
+        ));
+    }
+    if profiles::is_read_only(&profile) {
+        return Err(AppError::validation(
+            "This connection is read-only. Disable the read-only flag to write.",
+        ));
+    }
+    let name = valid_schema_name(profile.dialect, schema)?;
+    let kind = db::pool_for(state, connection_id, Some(database)).await?;
+    let PoolKind::Pg(pool) = kind else {
+        return Err(AppError::unsupported("PostgreSQL pool expected."));
+    };
+    sqlx::query(&format!("CREATE SCHEMA {}", quote_ident(profile.dialect, &name)))
+        .execute(&pool)
+        .await?;
+    Ok(())
+}
+
+pub async fn drop_schema_impl(
+    state: &AppState,
+    connection_id: &str,
+    database: &str,
+    schema: &str,
+) -> AppResult<()> {
+    let profile = db::profile(state, connection_id)?;
+    if profile.dialect != Dialect::Postgres {
+        return Err(AppError::unsupported(
+            "Schemas are available for PostgreSQL connections only.",
+        ));
+    }
+    if profiles::is_read_only(&profile) {
+        return Err(AppError::validation(
+            "This connection is read-only. Disable the read-only flag to write.",
+        ));
+    }
+    let name = valid_schema_name(profile.dialect, schema)?;
+    if is_system_schema(&name) {
+        return Err(AppError::validation(
+            "System schemas cannot be dropped from this client.",
+        ));
+    }
+    let kind = db::pool_for(state, connection_id, Some(database)).await?;
+    let PoolKind::Pg(pool) = kind else {
+        return Err(AppError::unsupported("PostgreSQL pool expected."));
+    };
+    sqlx::query(&format!(
+        "DROP SCHEMA {} CASCADE",
+        quote_ident(profile.dialect, &name)
+    ))
+    .execute(&pool)
+    .await?;
     Ok(())
 }
 
@@ -539,4 +638,24 @@ pub async fn drop_database(
     database: String,
 ) -> AppResult<()> {
     drop_database_impl(&state, &id, &database).await
+}
+
+#[tauri::command]
+pub async fn create_schema(
+    state: State<'_, AppState>,
+    id: String,
+    database: String,
+    schema: String,
+) -> AppResult<()> {
+    create_schema_impl(&state, &id, &database, &schema).await
+}
+
+#[tauri::command]
+pub async fn drop_schema(
+    state: State<'_, AppState>,
+    id: String,
+    database: String,
+    schema: String,
+) -> AppResult<()> {
+    drop_schema_impl(&state, &id, &database, &schema).await
 }

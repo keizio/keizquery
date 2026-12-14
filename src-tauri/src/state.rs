@@ -1,14 +1,14 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use crate::db::PoolEntry;
+use crate::db::{PoolEntry, PoolKey};
 use crate::error::AppResult;
 use crate::profiles::ProfileStore;
 
 pub struct AppState {
     pub data_dir: std::path::PathBuf,
     pub profiles: ProfileStore,
-    pub pools: Mutex<HashMap<String, PoolEntry>>,
+    pub pools: Mutex<HashMap<PoolKey, PoolEntry>>,
     pub terminals: Mutex<HashMap<String, crate::terminal::TermHandle>>,
     pub tunnels: tokio::sync::Mutex<HashMap<String, crate::ssh::TunnelEntry>>,
     pub tunnel_builds: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,

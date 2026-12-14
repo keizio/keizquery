@@ -43,8 +43,19 @@ async fn state_with(
     for _ in 0..15 {
         match db::build_pool(&profile, password).await {
             Ok(kind) => {
+                let database = if profile.dialect == Dialect::Postgres {
+                    profile
+                        .database
+                        .clone()
+                        .unwrap_or_else(|| "postgres".to_string())
+                } else {
+                    String::new()
+                };
                 state.pools.lock().unwrap().insert(
-                    label.to_string(),
+                    db::PoolKey {
+                        connection_id: label.to_string(),
+                        database,
+                    },
                     db::PoolEntry {
                         kind,
                         last_used: Instant::now(),
@@ -111,34 +122,34 @@ fn design(name: &str) -> TableDesign {
     }
 }
 
-async fn crud_roundtrip(state: &AppState, id: &str, database: &str, table: &str) {
+async fn crud_roundtrip(state: &AppState, id: &str, database: &str, namespace: &str, table: &str) {
     let dialect = db::profile(state, id).expect("profile").dialect;
     let drop = format!(
         "DROP TABLE IF EXISTS {}",
-        query::qualify(dialect, database, table)
+        query::qualify(dialect, namespace, table)
     );
-    query::execute(state, id, database, &drop, None)
+    query::execute(state, id, database, namespace, &drop, None)
         .await
         .expect("cleanup");
 
-    let preview = ddl::preview_design(state, id, database, &design(table))
+    let preview = ddl::preview_design(state, id, database, namespace, &design(table))
         .await
         .expect("preview");
     assert!(!preview.statements.is_empty());
-    ddl::apply_design(state, id, database, &design(table))
+    ddl::apply_design(state, id, database, namespace, &design(table))
         .await
         .expect("create");
 
-    let mut schema = schema::get_table_schema(state, id, database, table)
+    let mut table_schema = schema::get_table_schema(state, id, database, namespace, table)
         .await
         .expect("schema");
-    assert_eq!(schema.columns.len(), 3);
-    assert!(schema.columns[0].primary_key);
+    assert_eq!(table_schema.columns.len(), 3);
+    assert!(table_schema.columns[0].primary_key);
 
     let mut values = std::collections::BTreeMap::new();
     values.insert("name".to_string(), text("alpha"));
     values.insert("note".to_string(), Cell::Null);
-    let written = query::insert_row(state, id, database, table, values)
+    let written = query::insert_row(state, id, database, namespace, table, values)
         .await
         .expect("insert");
     assert_eq!(written.affected_rows, 1);
@@ -149,7 +160,7 @@ async fn crud_roundtrip(state: &AppState, id: &str, database: &str, table: &str)
         order_by: vec![],
         filters: vec![],
     };
-    let page = query::fetch_rows(state, id, database, table, q.clone())
+    let page = query::fetch_rows(state, id, database, namespace, table, q.clone())
         .await
         .expect("fetch");
     assert_eq!(page.rows.len(), 1);
@@ -162,7 +173,7 @@ async fn crud_roundtrip(state: &AppState, id: &str, database: &str, table: &str)
     key.insert("id".to_string(), id_cell);
     let mut updated = std::collections::BTreeMap::new();
     updated.insert("name".to_string(), text("beta"));
-    let res = query::update_row(state, id, database, table, updated, key.clone())
+    let res = query::update_row(state, id, database, namespace, table, updated, key.clone())
         .await
         .expect("update");
     assert_eq!(res.affected_rows, 1);
@@ -172,7 +183,7 @@ async fn crud_roundtrip(state: &AppState, id: &str, database: &str, table: &str)
         op: "eq".into(),
         value: Some(text("beta")),
     }];
-    let filtered = query::fetch_rows(state, id, database, table, q)
+    let filtered = query::fetch_rows(state, id, database, namespace, table, q)
         .await
         .expect("filtered");
     assert_eq!(filtered.rows.len(), 1);
@@ -198,19 +209,19 @@ async fn crud_roundtrip(state: &AppState, id: &str, database: &str, table: &str)
     });
     altered.engine = None;
     altered.charset = None;
-    ddl::apply_design(state, id, database, &altered)
+    ddl::apply_design(state, id, database, namespace, &altered)
         .await
         .expect("alter");
-    schema = schema::get_table_schema(state, id, database, table)
+    table_schema = schema::get_table_schema(state, id, database, namespace, table)
         .await
         .expect("schema after alter");
-    assert!(schema.columns.iter().any(|c| c.name == "qty"));
-    assert!(schema
+    assert!(table_schema.columns.iter().any(|c| c.name == "qty"));
+    assert!(table_schema
         .indexes
         .iter()
         .any(|i| i.name == format!("idx_{table}_name")));
 
-    let deleted = query::delete_row(state, id, database, table, key)
+    let deleted = query::delete_row(state, id, database, namespace, table, key)
         .await
         .expect("delete");
     assert_eq!(deleted.affected_rows, 1);
@@ -218,6 +229,7 @@ async fn crud_roundtrip(state: &AppState, id: &str, database: &str, table: &str)
         state,
         id,
         database,
+        namespace,
         table,
         RowQuery {
             limit: 10,
@@ -230,7 +242,7 @@ async fn crud_roundtrip(state: &AppState, id: &str, database: &str, table: &str)
     .expect("fetch after delete");
     assert_eq!(page.rows.len(), 0);
 
-    schema::drop_table(state, id, database, table)
+    schema::drop_table(state, id, database, namespace, table)
         .await
         .expect("drop");
 }
@@ -245,15 +257,15 @@ async fn smoke_mysql() {
     assert!(info.server_version.contains('8') || !info.server_version.is_empty());
     assert!(info.databases.iter().any(|d| d == "keizdb"));
 
-    let one = query::execute(&state, id, "keizdb", "SELECT 1 AS x, 'a' AS y", None)
+    let one = query::execute(&state, id, "keizdb", "keizdb", "SELECT 1 AS x, 'a' AS y", None)
         .await
         .expect("select");
     assert_eq!(one.row_count, 1);
     assert_eq!(one.columns.len(), 2);
 
-    crud_roundtrip(&state, id, "keizdb", "keiz_smoke").await;
+    crud_roundtrip(&state, id, "keizdb", "keizdb", "keiz_smoke").await;
 
-    let objects = schema::list_objects(&state, id, "keizdb").await.expect("objects");
+    let objects = schema::list_objects(&state, id, "keizdb", "keizdb").await.expect("objects");
     assert!(
         objects.iter().all(|o| !o.name.is_empty()),
         "object names must not be empty: {objects:?}"
@@ -271,11 +283,11 @@ async fn smoke_mariadb() {
     let id = "smoke-mariadb";
     let info = db::connection_info(&state, id).await.expect("connection info");
     assert!(info.databases.iter().any(|d| d == "keizdb"));
-    let one = query::execute(&state, id, "keizdb", "SELECT 2 AS x", None)
+    let one = query::execute(&state, id, "keizdb", "keizdb", "SELECT 2 AS x", None)
         .await
         .expect("select");
     assert_eq!(one.row_count, 1);
-    crud_roundtrip(&state, id, "keizdb", "keiz_smoke_maria").await;
+    crud_roundtrip(&state, id, "keizdb", "keizdb", "keiz_smoke_maria").await;
     let _ = std::fs::remove_dir_all(&state.data_dir);
 }
 
@@ -286,12 +298,125 @@ async fn smoke_postgres() {
     let id = "smoke-pg";
     let info = db::connection_info(&state, id).await.expect("connection info");
     assert!(!info.server_version.is_empty());
-    assert!(info.databases.iter().any(|d| d == "public"));
-    let one = query::execute(&state, id, "public", "SELECT 3 AS x", None)
+    assert!(info.databases.iter().any(|d| d == "keizdb"));
+    assert!(db::list_schemas(&state, id, "keizdb").await.expect("schemas").iter().any(|d| d == "public"));
+    let one = query::execute(&state, id, "keizdb", "public", "SELECT 3 AS x", None)
         .await
         .expect("select");
     assert_eq!(one.row_count, 1);
-    crud_roundtrip(&state, id, "public", "keiz_smoke_pg").await;
+    crud_roundtrip(&state, id, "keizdb", "public", "keiz_smoke_pg").await;
+    let _ = std::fs::remove_dir_all(&state.data_dir);
+}
+
+#[tokio::test]
+#[ignore]
+async fn smoke_postgres_multi_database() {
+    let state = state_with(
+        "smoke-pg-multi",
+        Dialect::Postgres,
+        15432,
+        "keizdb",
+        "postgres",
+        Some("rootpw"),
+    )
+    .await;
+    let id = "smoke-pg-multi";
+    let database = "keiz_multi";
+    let schema = "app";
+    let table = "keiz_multi_table";
+    let _ = schema::drop_database_impl(&state, id, database).await;
+    schema::create_database_impl(&state, id, database)
+        .await
+        .expect("create database");
+    let profile = db::profile(&state, id).expect("profile");
+    let kind = db::build_pool_at(
+        &profile,
+        Some("rootpw"),
+        "127.0.0.1",
+        15432,
+        Some(database),
+    )
+    .await
+    .expect("other database pool");
+    state.pools.lock().unwrap().insert(
+        db::PoolKey {
+            connection_id: id.to_string(),
+            database: database.to_string(),
+        },
+        db::PoolEntry {
+            kind,
+            last_used: Instant::now(),
+        },
+    );
+    let dbs = db::list_databases(&db::pool_for(&state, id, None).await.expect("pool"))
+        .await
+        .expect("list databases");
+    assert!(dbs.iter().any(|name| name == database));
+    schema::create_schema_impl(&state, id, database, schema)
+        .await
+        .expect("create schema");
+    let schemas = db::list_schemas(&state, id, database)
+        .await
+        .expect("list schemas");
+    assert!(schemas.iter().any(|name| name == schema));
+
+    let mut created = design(table);
+    created.engine = None;
+    created.charset = None;
+    ddl::apply_design(&state, id, database, schema, &created)
+        .await
+        .expect("create table in other database");
+
+    let mut values = std::collections::BTreeMap::new();
+    values.insert("name".to_string(), text("across databases"));
+    values.insert("note".to_string(), Cell::Null);
+    query::insert_row(&state, id, database, schema, table, values)
+        .await
+        .expect("insert in other database");
+
+    let page = query::fetch_rows(
+        &state,
+        id,
+        database,
+        schema,
+        table,
+        RowQuery {
+            limit: 50,
+            offset: 0,
+            order_by: vec![],
+            filters: vec![],
+        },
+    )
+    .await
+    .expect("read other database");
+    assert_eq!(page.rows.len(), 1);
+
+    let current = query::execute(
+        &state,
+        id,
+        database,
+        schema,
+        "SELECT current_schema()",
+        None,
+    )
+    .await
+    .expect("current schema");
+    assert_eq!(
+        current.rows.first().and_then(|row| row.first()),
+        Some(&text("app"))
+    );
+
+    let objects = schema::list_objects(&state, id, database, schema)
+        .await
+        .expect("objects");
+    assert!(objects.iter().any(|object| object.name == table));
+
+    schema::drop_schema_impl(&state, id, database, schema)
+        .await
+        .expect("drop schema");
+    schema::drop_database_impl(&state, id, database)
+        .await
+        .expect("drop database");
     let _ = std::fs::remove_dir_all(&state.data_dir);
 }
 
@@ -303,7 +428,7 @@ async fn smoke_read_only_blocks_writes() {
     let mut profile = state.profiles.get(id).expect("profile");
     profile.read_only = true;
     state.profiles.upsert(profile, None).expect("update");
-    let err = query::execute(&state, id, "keizdb", "CREATE TABLE nope (id int)", None)
+    let err = query::execute(&state, id, "keizdb", "keizdb", "CREATE TABLE nope (id int)", None)
         .await
         .expect_err("must fail");
     assert_eq!(err.code, "validation");
@@ -447,20 +572,21 @@ async fn smoke_transfer_roundtrip() {
             &state,
             id,
             db,
+            db,
             &format!("DROP TABLE IF EXISTS `keizdb`.`{t}`"),
             None,
         )
         .await;
     }
 
-    ddl::apply_design(&state, id, db, &design(src))
+    ddl::apply_design(&state, id, db, db, &design(src))
         .await
         .expect("create source");
     for name in ["one", "two", "three"] {
         let mut values = std::collections::BTreeMap::new();
         values.insert("name".to_string(), text(name));
         values.insert("note".to_string(), text("with,comma and \"quote\""));
-        query::insert_row(&state, id, db, src, values)
+        query::insert_row(&state, id, db, db, src, values)
             .await
             .expect("seed");
     }
@@ -475,6 +601,7 @@ async fn smoke_transfer_roundtrip() {
         ExportRequest {
             connection_id: id.into(),
             database: db.into(),
+            schema: db.into(),
             table: src.into(),
             format: "csv".into(),
             path: csv_path.to_string_lossy().to_string(),
@@ -493,6 +620,7 @@ async fn smoke_transfer_roundtrip() {
         ImportRequest {
             connection_id: id.into(),
             database: db.into(),
+            schema: db.into(),
             table: copy.into(),
             format: "csv".into(),
             path: csv_path.to_string_lossy().to_string(),
@@ -511,6 +639,7 @@ async fn smoke_transfer_roundtrip() {
         &state,
         id,
         db,
+        db,
         copy,
         RowQuery {
             limit: 50,
@@ -528,6 +657,7 @@ async fn smoke_transfer_roundtrip() {
         ExportRequest {
             connection_id: id.into(),
             database: db.into(),
+            schema: db.into(),
             table: src.into(),
             format: "json".into(),
             path: json_path.to_string_lossy().to_string(),
@@ -545,6 +675,7 @@ async fn smoke_transfer_roundtrip() {
         let _ = query::execute(
             &state,
             id,
+            db,
             db,
             &format!("DROP TABLE IF EXISTS `keizdb`.`{t}`"),
             None,
@@ -566,7 +697,7 @@ async fn smoke_sql_database_admin() {
     schema::create_database_impl(&state, id, name)
         .await
         .expect("create database");
-    let dbs = db::list_databases(&db::pool_for(&state, id).await.expect("pool"))
+    let dbs = db::list_databases(&db::pool_for(&state, id, None).await.expect("pool"))
         .await
         .expect("list");
     assert!(dbs.iter().any(|d| d == name));
@@ -577,7 +708,7 @@ async fn smoke_sql_database_admin() {
     schema::drop_database_impl(&state, id, name)
         .await
         .expect("drop database");
-    let dbs = db::list_databases(&db::pool_for(&state, id).await.expect("pool"))
+    let dbs = db::list_databases(&db::pool_for(&state, id, None).await.expect("pool"))
         .await
         .expect("list after drop");
     assert!(!dbs.iter().any(|d| d == name));
@@ -591,25 +722,41 @@ async fn smoke_sql_database_admin() {
     assert_eq!(refused.code, "validation");
     let _ = std::fs::remove_dir_all(&state.data_dir);
 
-    // PostgreSQL uses schemas for the same UI concept.
+    // PostgreSQL: databases and schemas are separate levels.
     let state = state_with("smoke-dbadmin-pg", Dialect::Postgres, 15432, "keizdb", "postgres", Some("rootpw")).await;
     let id = "smoke-dbadmin-pg";
-    let name = "keiz_schema";
-    let _ = schema::drop_database_impl(&state, id, name).await;
-    schema::create_database_impl(&state, id, name)
+    let database = "keiz_created_db";
+    let _ = schema::drop_database_impl(&state, id, database).await;
+    schema::create_database_impl(&state, id, database)
+        .await
+        .expect("create database");
+    let dbs = db::list_databases(&db::pool_for(&state, id, None).await.expect("pool"))
+        .await
+        .expect("list databases");
+    assert!(dbs.iter().any(|d| d == database));
+    let schema_name = "keiz_schema";
+    let _ = schema::drop_schema_impl(&state, id, "keizdb", schema_name).await;
+    schema::create_schema_impl(&state, id, "keizdb", schema_name)
         .await
         .expect("create schema");
-    let dbs = db::list_databases(&db::pool_for(&state, id).await.expect("pool"))
+    let schemas = db::list_schemas(&state, id, "keizdb")
         .await
         .expect("list schemas");
-    assert!(dbs.iter().any(|d| d == name));
-    schema::drop_database_impl(&state, id, name)
+    assert!(schemas.iter().any(|d| d == schema_name));
+    schema::drop_schema_impl(&state, id, "keizdb", schema_name)
         .await
         .expect("drop schema");
-    let dbs = db::list_databases(&db::pool_for(&state, id).await.expect("pool"))
+    let schemas = db::list_schemas(&state, id, "keizdb")
         .await
         .expect("list schemas after drop");
-    assert!(!dbs.iter().any(|d| d == name));
+    assert!(!schemas.iter().any(|d| d == schema_name));
+    schema::drop_database_impl(&state, id, database)
+        .await
+        .expect("drop database");
+    let dbs = db::list_databases(&db::pool_for(&state, id, None).await.expect("pool"))
+        .await
+        .expect("list databases after drop");
+    assert!(!dbs.iter().any(|d| d == database));
     let _ = std::fs::remove_dir_all(&state.data_dir);
 }
 
@@ -639,8 +786,19 @@ async fn add_profile(
     };
     state.profiles.upsert(profile.clone(), None).expect("second profile");
     let kind = db::build_pool(&profile, password).await.expect("second pool");
+    let database = if profile.dialect == Dialect::Postgres {
+        profile
+            .database
+            .clone()
+            .unwrap_or_else(|| "postgres".to_string())
+    } else {
+        String::new()
+    };
     state.pools.lock().unwrap().insert(
-        id.to_string(),
+        db::PoolKey {
+            connection_id: id.to_string(),
+            database,
+        },
         db::PoolEntry {
             kind,
             last_used: Instant::now(),
@@ -663,6 +821,7 @@ async fn smoke_table_transfer() {
             &state,
             conn,
             "keizdb",
+            "keizdb",
             &format!(
                 "DROP TABLE IF EXISTS {}",
                 query::qualify(dialect, "keizdb", table)
@@ -672,14 +831,14 @@ async fn smoke_table_transfer() {
         .await;
     }
 
-    ddl::apply_design(&state, "smoke-xfer", "keizdb", &design(source))
+    ddl::apply_design(&state, "smoke-xfer", "keizdb", "keizdb", &design(source))
         .await
         .expect("source table");
     for name in ["one", "two", "three"] {
         let mut values = std::collections::BTreeMap::new();
         values.insert("name".to_string(), text(name));
         values.insert("note".to_string(), Cell::Null);
-        query::insert_row(&state, "smoke-xfer", "keizdb", source, values)
+        query::insert_row(&state, "smoke-xfer", "keizdb", "keizdb", source, values)
             .await
             .expect("seed");
     }
@@ -687,9 +846,11 @@ async fn smoke_table_transfer() {
     let request = TransferRequest {
         source_connection_id: "smoke-xfer".into(),
         source_database: "keizdb".into(),
+        source_schema: "keizdb".into(),
         source_table: source.into(),
         target_connection_id: "smoke-xfer-target".into(),
         target_database: "keizdb".into(),
+        target_schema: "keizdb".into(),
         target_table: target.into(),
         mode: "append".into(),
         create_table: true,
@@ -703,6 +864,7 @@ async fn smoke_table_transfer() {
     let page = query::fetch_rows(
         &state,
         "smoke-xfer-target",
+        "keizdb",
         "keizdb",
         target,
         RowQuery { limit: 50, offset: 0, order_by: vec![], filters: vec![] },
@@ -722,6 +884,7 @@ async fn smoke_table_transfer() {
         &state,
         "smoke-xfer-target",
         "keizdb",
+        "keizdb",
         target,
         RowQuery { limit: 50, offset: 0, order_by: vec![], filters: vec![] },
     )
@@ -734,6 +897,7 @@ async fn smoke_table_transfer() {
         let _ = query::execute(
             &state,
             conn,
+            "keizdb",
             "keizdb",
             &format!(
                 "DROP TABLE IF EXISTS {}",

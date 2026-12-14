@@ -11,7 +11,8 @@ experiment.
 - Add a connection from a pasted URI (`mysql://`, `mariadb://`, `postgres://`,
   `mongodb://`, `mongodb+srv://`); the password moves to the keychain and SRV
   hostnames are resolved by the MongoDB driver.
-- Object tree: databases (PostgreSQL: schemas) → tables, views, collections.
+- Object tree: PostgreSQL databases → schemas → tables/views; MySQL/MariaDB and
+  MongoDB databases → tables/views/collections.
 - SQL editor with schema-aware autocomplete, run-all/selection, history and
   snippets.
 - Data grid: server paging, filters, sort, staged edits, PK-keyed apply, cell

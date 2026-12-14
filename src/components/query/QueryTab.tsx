@@ -54,11 +54,16 @@ import { ExportDialog } from "../transfer/ExportDialog";
 
 const schemaCache = new Map<string, Promise<TableSchema>>();
 
-function tableSchema(connectionId: string, database: string, table: string) {
-  const key = `${connectionId}\u0000${database}\u0000${table}`;
+function tableSchema(
+  connectionId: string,
+  database: string,
+  schema: string,
+  table: string,
+) {
+  const key = `${connectionId}\u0000${database}\u0000${schema}\u0000${table}`;
   const cached = schemaCache.get(key);
   if (cached) return cached;
-  const promise = getTableSchema(connectionId, database, table).catch((error) => {
+  const promise = getTableSchema(connectionId, database, schema, table).catch((error) => {
     schemaCache.delete(key);
     throw error;
   });
@@ -66,12 +71,17 @@ function tableSchema(connectionId: string, database: string, table: string) {
   return promise;
 }
 
-export function invalidateSchemaCache(connectionId?: string, database?: string) {
+export function invalidateSchemaCache(
+  connectionId?: string,
+  database?: string,
+  schema?: string,
+) {
   for (const key of Array.from(schemaCache.keys())) {
-    const [conn, db] = key.split("\u0000");
+    const [conn, db, ns] = key.split("\u0000");
     if (
       (connectionId === undefined || conn === connectionId) &&
-      (database === undefined || db === database)
+      (database === undefined || db === database) &&
+      (schema === undefined || ns === schema)
     ) {
       schemaCache.delete(key);
     }
@@ -89,7 +99,11 @@ export function QueryTab({ tab }: { tab: QueryDocTab }) {
   const { notify } = useToast();
   const profile = profiles.find((item) => item.id === tab.connectionId);
   const runtime = runtimes[tab.connectionId];
-  const namespace = runtime?.namespaces.find((entry) => entry.name === tab.database);
+  const databaseEntry = runtime?.namespaces.find((entry) => entry.name === tab.database);
+  const namespace =
+    runtime?.profile.dialect === "postgres"
+      ? databaseEntry?.children.find((entry) => entry.name === tab.schema)
+      : databaseEntry;
 
   const [sqlText, setSqlText] = useState(tab.sql);
   const sqlRef = useRef(tab.sql);
@@ -120,9 +134,16 @@ export function QueryTab({ tab }: { tab: QueryDocTab }) {
 
   useEffect(() => {
     if (!namespace?.loaded && !namespace?.loading) {
-      void loadNamespace(tab.connectionId, tab.database);
+      void loadNamespace(tab.connectionId, tab.database, tab.schema);
     }
-  }, [namespace?.loaded, namespace?.loading, loadNamespace, tab.connectionId, tab.database]);
+  }, [
+    namespace?.loaded,
+    namespace?.loading,
+    loadNamespace,
+    tab.connectionId,
+    tab.database,
+    tab.schema,
+  ]);
 
   useEffect(() => {
     if (panel === "history") setHistory(loadHistory());
@@ -165,7 +186,7 @@ export function QueryTab({ tab }: { tab: QueryDocTab }) {
         if (cancelledEffect) return;
         const batch = toLoad.slice(index, index + 6);
         const loaded = await Promise.allSettled(
-          batch.map((name) => tableSchema(tab.connectionId, tab.database, name)),
+          batch.map((name) => tableSchema(tab.connectionId, tab.database, tab.schema, name)),
         );
         if (cancelledEffect) return;
         setSchema((current) => {
@@ -180,7 +201,7 @@ export function QueryTab({ tab }: { tab: QueryDocTab }) {
               next[name] = columns;
               changed = true;
             }
-            next[`${tab.database}.${name}`] = columns;
+            next[`${tab.schema}.${name}`] = columns;
           });
           return changed ? next : current;
         });
@@ -189,7 +210,7 @@ export function QueryTab({ tab }: { tab: QueryDocTab }) {
     return () => {
       cancelledEffect = true;
     };
-  }, [objectSignature, tab.connectionId, tab.database]);
+  }, [objectSignature, tab.connectionId, tab.database, tab.schema]);
 
   const changeSql = (next: string) => {
     sqlRef.current = next;
@@ -248,6 +269,7 @@ export function QueryTab({ tab }: { tab: QueryDocTab }) {
       const next = await executeQuery(
         tab.connectionId,
         tab.database,
+        tab.schema,
         sqlToRun,
         undefined,
         queryId,
@@ -275,7 +297,7 @@ export function QueryTab({ tab }: { tab: QueryDocTab }) {
         sql: explain ? `EXPLAIN ${sql}` : sql,
         connectionId: tab.connectionId,
         connectionName: profile?.name ?? "Unknown",
-        database: tab.database,
+        database: tab.schema === tab.database ? tab.database : `${tab.database}.${tab.schema}`,
         at: Date.now(),
         durationMs: next.durationMs,
         rows: next.rowCount,
@@ -295,7 +317,7 @@ export function QueryTab({ tab }: { tab: QueryDocTab }) {
             sql,
             connectionId: tab.connectionId,
             connectionName: profile?.name ?? "Unknown",
-            database: tab.database,
+            database: tab.schema === tab.database ? tab.database : `${tab.database}.${tab.schema}`,
             at: Date.now(),
             durationMs: performance.now() - started,
             rows: 0,
@@ -467,7 +489,9 @@ export function QueryTab({ tab }: { tab: QueryDocTab }) {
         <span className="doc-context">
           <span className="doc-context-name">{profile?.name ?? "Missing connection"}</span>
           <span className="doc-context-sep">/</span>
-          <span className="mono">{tab.database}</span>
+          <span className="mono">
+                      {tab.schema === tab.database ? tab.database : `${tab.database} / ${tab.schema}`}
+                    </span>
           {profile?.readOnly ? <span className="mini-badge">RO</span> : null}
         </span>
         <span className="spacer" />
@@ -718,6 +742,7 @@ export function QueryTab({ tab }: { tab: QueryDocTab }) {
             <QueryBuilder
               dialect={profile?.dialect ?? "mysql"}
               database={tab.database}
+                        schema={tab.schema}
               tables={builderTables}
               onInsert={(sql) => {
                 loadSql(sql);
@@ -948,6 +973,7 @@ export function QueryTab({ tab }: { tab: QueryDocTab }) {
         <ExportDialog
           connectionId={tab.connectionId}
           database={tab.database}
+                        schema={tab.schema}
           table={null}
           result={{
             columns: result.columns,

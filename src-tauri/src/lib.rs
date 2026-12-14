@@ -121,7 +121,7 @@ async fn test_connection(input: ConnectionInput) -> AppResult<ConnectionInfo> {
             },
         };
         let tunnel = ssh::open_tunnel(&profile, ssh_password.as_deref(), passphrase.as_deref()).await?;
-        let kind = db::build_pool_at(&profile, password.as_deref(), "127.0.0.1", tunnel.local_port).await?;
+        let kind = db::build_pool_at(&profile, password.as_deref(), "127.0.0.1", tunnel.local_port, None).await?;
         let info = db::describe(&kind, profile.dialect).await;
         let _ = tunnel
             .handle
@@ -178,8 +178,17 @@ async fn disconnect_connection(state: State<'_, AppState>, id: String) -> AppRes
 #[tauri::command]
 async fn list_databases(state: State<'_, AppState>, id: String) -> AppResult<Vec<String>> {
     db::profile(&state, &id)?;
-    let kind = db::pool_for(&state, &id).await?;
+    let kind = db::pool_for(&state, &id, None).await?;
     db::list_databases(&kind).await
+}
+
+#[tauri::command]
+async fn list_schemas(
+    state: State<'_, AppState>,
+    id: String,
+    database: String,
+) -> AppResult<Vec<String>> {
+    db::list_schemas(&state, &id, &database).await
 }
 
 #[tauri::command]
@@ -187,8 +196,9 @@ async fn list_objects(
     state: State<'_, AppState>,
     id: String,
     database: String,
+    schema: String,
 ) -> AppResult<Vec<DbObject>> {
-    schema::list_objects(&state, &id, &database).await
+    crate::schema::list_objects(&state, &id, &database, &schema).await
 }
 
 #[tauri::command]
@@ -196,9 +206,10 @@ async fn get_table_schema(
     state: State<'_, AppState>,
     id: String,
     database: String,
+    schema: String,
     table: String,
 ) -> AppResult<TableSchema> {
-    schema::get_table_schema(&state, &id, &database, &table).await
+    crate::schema::get_table_schema(&state, &id, &database, &schema, &table).await
 }
 
 #[tauri::command]
@@ -206,9 +217,10 @@ async fn drop_table(
     state: State<'_, AppState>,
     id: String,
     database: String,
+    schema: String,
     table: String,
 ) -> AppResult<()> {
-    schema::drop_table(&state, &id, &database, &table).await
+    crate::schema::drop_table(&state, &id, &database, &schema, &table).await
 }
 
 #[tauri::command]
@@ -216,11 +228,21 @@ async fn execute_query(
     state: State<'_, AppState>,
     id: String,
     database: String,
+    schema: String,
     sql: String,
     limit: Option<u32>,
     query_id: Option<String>,
 ) -> AppResult<QueryResult> {
-    query::execute_with_cancel(&state, &id, &database, &sql, limit, query_id.as_deref()).await
+    query::execute_with_cancel(
+        &state,
+        &id,
+        &database,
+        &schema,
+        &sql,
+        limit,
+        query_id.as_deref(),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -228,10 +250,11 @@ async fn fetch_rows(
     state: State<'_, AppState>,
     id: String,
     database: String,
+    schema: String,
     table: String,
     query: RowQuery,
 ) -> AppResult<TablePage> {
-    query::fetch_rows(&state, &id, &database, &table, query).await
+    query::fetch_rows(&state, &id, &database, &schema, &table, query).await
 }
 
 #[tauri::command]
@@ -239,10 +262,11 @@ async fn insert_row(
     state: State<'_, AppState>,
     id: String,
     database: String,
+    schema: String,
     table: String,
     values: BTreeMap<String, Cell>,
 ) -> AppResult<WriteResult> {
-    query::insert_row(&state, &id, &database, &table, values).await
+    query::insert_row(&state, &id, &database, &schema, &table, values).await
 }
 
 #[tauri::command]
@@ -250,11 +274,12 @@ async fn update_row(
     state: State<'_, AppState>,
     id: String,
     database: String,
+    schema: String,
     table: String,
     values: BTreeMap<String, Cell>,
     key: BTreeMap<String, Cell>,
 ) -> AppResult<WriteResult> {
-    query::update_row(&state, &id, &database, &table, values, key).await
+    query::update_row(&state, &id, &database, &schema, &table, values, key).await
 }
 
 #[tauri::command]
@@ -262,10 +287,11 @@ async fn delete_row(
     state: State<'_, AppState>,
     id: String,
     database: String,
+    schema: String,
     table: String,
     key: BTreeMap<String, Cell>,
 ) -> AppResult<WriteResult> {
-    query::delete_row(&state, &id, &database, &table, key).await
+    query::delete_row(&state, &id, &database, &schema, &table, key).await
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -293,11 +319,14 @@ pub fn run() {
             connect_connection,
             disconnect_connection,
             list_databases,
+            list_schemas,
             list_objects,
             get_table_schema,
             drop_table,
             schema::create_database,
             schema::drop_database,
+            schema::create_schema,
+            schema::drop_schema,
             execute_query,
             fetch_rows,
             insert_row,

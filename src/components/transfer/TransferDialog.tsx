@@ -17,11 +17,13 @@ function family(dialect: string): "mysql" | "postgres" | "mongodb" {
 export function TransferDialog({
   connectionId,
   database,
+  schema,
   table,
   onClose,
 }: {
   connectionId: string;
   database: string;
+  schema: string;
   table: string;
   onClose: () => void;
 }) {
@@ -38,6 +40,7 @@ export function TransferDialog({
   );
   const [targetId, setTargetId] = useState(connectionId);
   const [targetDatabase, setTargetDatabase] = useState(database);
+  const [targetSchema, setTargetSchema] = useState(schema);
   const [targetTable, setTargetTable] = useState(table);
   const [mode, setMode] = useState<"append" | "truncate">("append");
   const [createTable, setCreateTable] = useState(true);
@@ -60,9 +63,11 @@ export function TransferDialog({
       const next = await transferTable({
         sourceConnectionId: connectionId,
         sourceDatabase: database,
+        sourceSchema: schema,
         sourceTable: table,
         targetConnectionId: targetId,
         targetDatabase: targetDatabase.trim(),
+        targetSchema: targetSchema.trim() || targetDatabase.trim(),
         targetTable: targetTable.trim(),
         mode,
         createTable,
@@ -78,7 +83,7 @@ export function TransferDialog({
   return (
     <Dialog
       title="Transfer data"
-      subtitle={`${database}.${table}`}
+      subtitle={`${schema === database ? database : `${database}.${schema}`}.${table}`}
       width={520}
       busy={running}
       onClose={onClose}
@@ -152,6 +157,19 @@ export function TransferDialog({
             disabled={running}
           />
         </label>
+        {source?.dialect === "postgres" ? (
+          <label className="field">
+            <span className="field-label">Target schema</span>
+            <input
+              className="input mono"
+              value={targetSchema}
+              onChange={(event) => setTargetSchema(event.target.value)}
+              spellCheck={false}
+              placeholder="public"
+              disabled={running}
+            />
+          </label>
+        ) : null}
         <label className="field">
           <span className="field-label">Target table</span>
           <input

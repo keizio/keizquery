@@ -15,6 +15,7 @@ import {
   listConnections,
   listDatabases,
   listObjects,
+  listSchemas,
   toIpcError,
   type AppInfo,
   type ConnectionInfo,
@@ -42,6 +43,7 @@ export interface QueryDocTab extends TabBase {
   kind: "query";
   connectionId: string;
   database: string;
+  schema: string;
   sql: string;
 }
 
@@ -49,6 +51,7 @@ export interface TableDataDocTab extends TabBase {
   kind: "table-data";
   connectionId: string;
   database: string;
+  schema: string;
   table: string;
   objectKind: "table" | "view";
 }
@@ -57,6 +60,7 @@ export interface DesignerDocTab extends TabBase {
   kind: "designer";
   connectionId: string;
   database: string;
+  schema: string;
   table: string | null;
 }
 
@@ -71,6 +75,7 @@ export interface ErDocTab extends TabBase {
   kind: "er-diagram";
   connectionId: string;
   database: string;
+  schema: string;
 }
 
 export type DocTab =
@@ -84,10 +89,14 @@ export type ConnectionStatus = "idle" | "connecting" | "connected" | "error";
 
 export interface NamespaceEntry {
   name: string;
+  /** `database` for the first level; `schema` inside a PostgreSQL database. */
+  kind: "database" | "schema";
   expanded: boolean;
   loaded: boolean;
   loading: boolean;
   objects: DbObject[];
+  /** PostgreSQL databases only: their schemas. */
+  children: NamespaceEntry[];
   error: IpcError | null;
 }
 
@@ -109,9 +118,20 @@ interface AppStore {
   connect: (id: string) => Promise<boolean>;
   disconnect: (id: string) => Promise<void>;
   refreshNamespaces: (id: string) => Promise<void>;
-  loadNamespace: (id: string, database: string, force?: boolean) => Promise<void>;
-  reloadNamespace: (id: string, database: string) => Promise<void>;
-  setNamespaceExpanded: (id: string, database: string, expanded: boolean) => void;
+  loadNamespace: (
+    id: string,
+    database: string,
+    schema?: string | null,
+    force?: boolean,
+  ) => Promise<void>;
+  reloadNamespace: (id: string, database: string, schema?: string | null) => Promise<void>;
+  setDatabaseExpanded: (id: string, database: string, expanded: boolean) => void;
+  setSchemaExpanded: (
+    id: string,
+    database: string,
+    schema: string,
+    expanded: boolean,
+  ) => void;
   setConnectionExpanded: (id: string, expanded: boolean) => void;
   tabs: DocTab[];
   activeTabId: string | null;
@@ -123,17 +143,20 @@ interface AppStore {
   openQueryTab: (
     connectionId: string,
     database?: string | null,
+    schema?: string | null,
     sql?: string,
   ) => Promise<QueryDocTab | null>;
   openTableData: (
     connectionId: string,
     database: string,
+    schema: string,
     table: string,
     objectKind?: "table" | "view",
   ) => Promise<TableDataDocTab | null>;
   openDesigner: (
     connectionId: string,
     database: string,
+    schema: string,
     table: string | null,
   ) => Promise<DesignerDocTab | null>;
   openMongoCollection: (
@@ -144,6 +167,7 @@ interface AppStore {
   openErDiagram: (
     connectionId: string,
     database: string,
+    schema: string,
   ) => Promise<ErDocTab | null>;
   sidebarWidth: number;
   setSidebarWidth: (value: number) => void;
@@ -160,6 +184,7 @@ interface AppStore {
   appInfo: AppInfo | null;
   profileById: (id: string) => ConnectionProfile | undefined;
   defaultDatabase: (id: string) => string | null;
+  defaultSchema: (id: string, database: string) => string | null;
 }
 
 const AppContext = createContext<AppStore | null>(null);
@@ -167,10 +192,25 @@ const AppContext = createContext<AppStore | null>(null);
 function namespaceDefaults(names: string[]): NamespaceEntry[] {
   return names.map((name) => ({
     name,
+    kind: "database",
     expanded: false,
     loaded: false,
     loading: false,
     objects: [],
+    children: [],
+    error: null,
+  }));
+}
+
+function schemaDefaults(names: string[]): NamespaceEntry[] {
+  return names.map((name) => ({
+    name,
+    kind: "schema",
+    expanded: false,
+    loaded: false,
+    loading: false,
+    objects: [],
+    children: [],
     error: null,
   }));
 }
@@ -266,20 +306,26 @@ export function AppProvider({ children }: { children: ReactNode }) {
     const runtime = runtimesRef.current[id];
     if (!runtime) return null;
     if (runtime.info && runtime.info.databases.length > 0) {
-      if (runtime.profile.dialect === "postgres") {
-        return runtime.info.databases.includes("public")
-          ? "public"
-          : runtime.info.databases[0];
-      }
       if (
         runtime.profile.database &&
         runtime.info.databases.includes(runtime.profile.database)
       ) {
         return runtime.profile.database;
       }
+      if (runtime.info.databases.includes("postgres")) return "postgres";
       return runtime.info.databases[0];
     }
     return runtime.profile.database ?? null;
+  }, []);
+
+  const defaultSchema = useCallback((id: string, database: string): string | null => {
+    const runtime = runtimesRef.current[id];
+    if (!runtime) return null;
+    if (runtime.profile.dialect !== "postgres") return database;
+    const entry = runtime.namespaces.find((item) => item.name === database);
+    if (!entry) return "public";
+    if (entry.children.some((item) => item.name === "public")) return "public";
+    return entry.children[0]?.name ?? "public";
   }, []);
 
   /* ----------------------------------------------------------- connection */
@@ -353,18 +399,144 @@ export function AppProvider({ children }: { children: ReactNode }) {
         ...runtime,
         namespaces: names.map((name) => {
           const previous = runtime.namespaces.find((item) => item.name === name);
-          return previous ?? {
-            name,
-            expanded: false,
-            loaded: false,
-            loading: false,
-            objects: [],
-            error: null,
-          };
+          return previous
+            ? { ...previous, error: null, loading: false }
+            : {
+                name,
+                kind: "database",
+                expanded: false,
+                loaded: false,
+                loading: false,
+                objects: [],
+                children: [],
+                error: null,
+              };
         }),
       }));
     },
     [patchRuntime],
+  );
+
+  const loadObjects = useCallback(
+    async (id: string, database: string, schema: string, force = false) => {
+      const runtime = runtimesRef.current[id];
+      const databaseEntry = runtime?.namespaces.find((entry) => entry.name === database);
+      if (!databaseEntry) return;
+      const postgres = runtime?.profile.dialect === "postgres";
+      const schemaEntry = postgres
+        ? databaseEntry.children.find((entry) => entry.name === schema)
+        : databaseEntry;
+      if (!schemaEntry) return;
+      if (schemaEntry.loaded && !force) return;
+      const mark = (updater: (entry: NamespaceEntry) => NamespaceEntry) =>
+        patchRuntime(id, (current) => ({
+          ...current,
+          namespaces: current.namespaces.map((entry) =>
+            entry.name === database && postgres
+              ? {
+                  ...entry,
+                  children: entry.children.map((child) =>
+                    child.name === schema ? updater(child) : child,
+                  ),
+                }
+              : entry.name === database
+                ? updater(entry)
+                : entry,
+          ),
+        }));
+      mark((entry) => ({ ...entry, loading: true, error: null, expanded: true }));
+      try {
+        const objects = await listObjects(id, database, schema);
+        mark((entry) => ({
+          ...entry,
+          objects,
+          loading: false,
+          loaded: true,
+          error: null,
+        }));
+      } catch (error) {
+        const ipcError = toIpcError(error);
+        mark((entry) => ({
+          ...entry,
+          loading: false,
+          loaded: true,
+          error: ipcError,
+        }));
+      }
+    },
+    [patchRuntime],
+  );
+
+  const loadSchemas = useCallback(
+    async (id: string, database: string, force = false) => {
+      const runtime = runtimesRef.current[id];
+      const entry = runtime?.namespaces.find((item) => item.name === database);
+      if (!entry) return;
+      if (entry.loaded && !force) return;
+      patchRuntime(id, (current) => ({
+        ...current,
+        namespaces: current.namespaces.map((item) =>
+          item.name === database
+            ? { ...item, loading: true, error: null, expanded: true }
+            : item,
+        ),
+      }));
+      try {
+        const names = await listSchemas(id, database);
+        patchRuntime(id, (current) => ({
+          ...current,
+          namespaces: current.namespaces.map((item) => {
+            if (item.name !== database) return item;
+            return {
+              ...item,
+              loading: false,
+              loaded: true,
+              error: null,
+              children: names.map((name) => {
+                const previous = item.children.find((child) => child.name === name);
+                return previous ?? schemaDefaults([name])[0];
+              }),
+            };
+          }),
+        }));
+      } catch (error) {
+        const ipcError = toIpcError(error);
+        patchRuntime(id, (current) => ({
+          ...current,
+          namespaces: current.namespaces.map((item) =>
+            item.name === database
+              ? { ...item, loading: false, loaded: true, error: ipcError }
+              : item,
+          ),
+        }));
+      }
+    },
+    [patchRuntime],
+  );
+
+  const loadNamespace = useCallback(
+    async (
+      id: string,
+      database: string,
+      schema?: string | null,
+      force = false,
+    ) => {
+      const runtime = runtimesRef.current[id];
+      if (!runtime) return;
+      if (runtime.profile.dialect === "postgres" && !schema) {
+        await loadSchemas(id, database, force);
+        return;
+      }
+      await loadObjects(id, database, schema ?? database, force);
+    },
+    [loadObjects, loadSchemas],
+  );
+
+  const reloadNamespace = useCallback(
+    async (id: string, database: string, schema?: string | null) => {
+      await loadNamespace(id, database, schema, true);
+    },
+    [loadNamespace],
   );
 
   const refreshNamespaces = useCallback(
@@ -379,11 +551,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
           info: runtime.info ? { ...runtime.info, databases: names } : runtime.info,
         }));
         const runtime = runtimesRef.current[id];
-        const toReload = runtime?.namespaces.filter((entry) => entry.loaded) ?? [];
-        await Promise.all(
-          toReload.map(async (entry) => {
+        if (!runtime) return;
+        const postgres = runtime.profile.dialect === "postgres";
+        const toReload =
+          runtime.namespaces.filter((entry) => entry.loaded || entry.expanded) ?? [];
+        for (const entry of toReload) {
+          if (!postgres) {
             try {
-              const objects = await listObjects(id, entry.name);
+              const objects = await listObjects(id, entry.name, entry.name);
               patchRuntime(id, (current) => ({
                 ...current,
                 namespaces: current.namespaces.map((item) =>
@@ -393,8 +568,62 @@ export function AppProvider({ children }: { children: ReactNode }) {
             } catch {
               // keep prior objects; the row-level retry handles errors
             }
-          }),
-        );
+            continue;
+          }
+          try {
+            const schemas = await listSchemas(id, entry.name);
+            patchRuntime(id, (current) => ({
+              ...current,
+              namespaces: current.namespaces.map((item) =>
+                item.name === entry.name
+                  ? {
+                      ...item,
+                      loaded: true,
+                      loading: false,
+                      error: null,
+                      children: schemas.map((name) => {
+                        const previous = item.children.find(
+                          (child) => child.name === name,
+                        );
+                        return previous ?? schemaDefaults([name])[0];
+                      }),
+                    }
+                  : item,
+              ),
+            }));
+          } catch {
+            continue;
+          }
+          const refreshed = runtimesRef.current[id]?.namespaces.find(
+            (item) => item.name === entry.name,
+          );
+          const loadedSchemas =
+            refreshed?.children.filter((child) => child.loaded) ?? [];
+          await Promise.all(
+            loadedSchemas.map(async (child) => {
+              try {
+                const objects = await listObjects(id, entry.name, child.name);
+                patchRuntime(id, (current) => ({
+                  ...current,
+                  namespaces: current.namespaces.map((item) =>
+                    item.name === entry.name
+                      ? {
+                          ...item,
+                          children: item.children.map((schema) =>
+                            schema.name === child.name
+                              ? { ...schema, objects, error: null }
+                              : schema,
+                          ),
+                        }
+                      : item,
+                  ),
+                }));
+              } catch {
+                // keep prior objects
+              }
+            }),
+          );
+        }
       } catch (error) {
         notify("Could not refresh namespaces.", "error", toIpcError(error).message);
       }
@@ -402,53 +631,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     [applyNamespaces, notify, patchRuntime],
   );
 
-  const loadNamespace = useCallback(
-    async (id: string, database: string, force = false) => {
-      const runtime = runtimesRef.current[id];
-      const existing = runtime?.namespaces.find((entry) => entry.name === database);
-      if (!existing) return;
-      if (existing.loaded && !force) return;
-      patchRuntime(id, (current) => ({
-        ...current,
-        namespaces: current.namespaces.map((entry) =>
-          entry.name === database
-            ? { ...entry, loading: true, error: null, expanded: true }
-            : entry,
-        ),
-      }));
-      try {
-        const objects = await listObjects(id, database);
-        patchRuntime(id, (current) => ({
-          ...current,
-          namespaces: current.namespaces.map((entry) =>
-            entry.name === database
-              ? { ...entry, objects, loading: false, loaded: true, error: null }
-              : entry,
-          ),
-        }));
-      } catch (error) {
-        const ipcError = toIpcError(error);
-        patchRuntime(id, (current) => ({
-          ...current,
-          namespaces: current.namespaces.map((entry) =>
-            entry.name === database
-              ? { ...entry, loading: false, loaded: true, error: ipcError }
-              : entry,
-          ),
-        }));
-      }
-    },
-    [patchRuntime],
-  );
-
-  const reloadNamespace = useCallback(
-    async (id: string, database: string) => {
-      await loadNamespace(id, database, true);
-    },
-    [loadNamespace],
-  );
-
-  const setNamespaceExpanded = useCallback(
+  const setDatabaseExpanded = useCallback(
     (id: string, database: string, expanded: boolean) => {
       patchRuntime(id, (runtime) => ({
         ...runtime,
@@ -456,9 +639,36 @@ export function AppProvider({ children }: { children: ReactNode }) {
           entry.name === database ? { ...entry, expanded } : entry,
         ),
       }));
-      if (expanded) void loadNamespace(id, database);
+      if (expanded) {
+        const runtime = runtimesRef.current[id];
+        if (runtime?.profile.dialect === "postgres") {
+          void loadSchemas(id, database);
+        } else {
+          void loadObjects(id, database, database);
+        }
+      }
     },
-    [loadNamespace, patchRuntime],
+    [loadObjects, loadSchemas, patchRuntime],
+  );
+
+  const setSchemaExpanded = useCallback(
+    (id: string, database: string, schema: string, expanded: boolean) => {
+      patchRuntime(id, (runtime) => ({
+        ...runtime,
+        namespaces: runtime.namespaces.map((entry) =>
+          entry.name === database
+            ? {
+                ...entry,
+                children: entry.children.map((child) =>
+                  child.name === schema ? { ...child, expanded } : child,
+                ),
+              }
+            : entry,
+        ),
+      }));
+      if (expanded) void loadObjects(id, database, schema);
+    },
+    [loadObjects, patchRuntime],
   );
 
   const setConnectionExpanded = useCallback(
@@ -523,12 +733,30 @@ export function AppProvider({ children }: { children: ReactNode }) {
   );
 
   const openQueryTab = useCallback(
-    async (connectionId: string, database?: string | null, sql = "") => {
+    async (
+      connectionId: string,
+      database?: string | null,
+      schema?: string | null,
+      sql = "",
+    ) => {
       const runtime = await ensureConnected(connectionId);
       if (!runtime) return null;
       const db = database ?? defaultDatabase(connectionId);
       if (!db) {
         notify("This connection has no database to query.", "error");
+        return null;
+      }
+      const postgres = runtime.profile.dialect === "postgres";
+      if (postgres) {
+        const entry = runtimesRef.current[connectionId]?.namespaces.find(
+          (item) => item.name === db,
+        );
+        if (!entry?.loaded) await loadSchemas(connectionId, db);
+        if (!schema) schema = defaultSchema(connectionId, db);
+      }
+      const targetSchema = schema ?? db;
+      if (!targetSchema) {
+        notify("This database has no schema to query.", "error");
         return null;
       }
       const tab: QueryDocTab = {
@@ -538,17 +766,32 @@ export function AppProvider({ children }: { children: ReactNode }) {
         dirty: sql.length > 0,
         connectionId,
         database: db,
+        schema: targetSchema,
         sql,
       };
       commitTabs([...tabsRef.current, tab]);
       activate(tab.id);
       return tab;
     },
-    [activate, commitTabs, defaultDatabase, ensureConnected, notify],
+    [
+      activate,
+      commitTabs,
+      defaultDatabase,
+      defaultSchema,
+      ensureConnected,
+      loadSchemas,
+      notify,
+    ],
   );
 
   const openTableData = useCallback(
-    async (connectionId: string, database: string, table: string, objectKind: "table" | "view" = "table") => {
+    async (
+      connectionId: string,
+      database: string,
+      schema: string,
+      table: string,
+      objectKind: "table" | "view" = "table",
+    ) => {
       const runtime = await ensureConnected(connectionId);
       if (!runtime) return null;
       const existing = tabsRef.current.find(
@@ -556,6 +799,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
           tab.kind === "table-data" &&
           tab.connectionId === connectionId &&
           tab.database === database &&
+          tab.schema === schema &&
           tab.table === table,
       );
       if (existing) {
@@ -569,6 +813,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         dirty: false,
         connectionId,
         database,
+        schema,
         table,
         objectKind,
       };
@@ -580,7 +825,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
   );
 
   const openDesigner = useCallback(
-    async (connectionId: string, database: string, table: string | null) => {
+    async (
+      connectionId: string,
+      database: string,
+      schema: string,
+      table: string | null,
+    ) => {
       const runtime = await ensureConnected(connectionId);
       if (!runtime) return null;
       if (table) {
@@ -589,6 +839,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
             tab.kind === "designer" &&
             tab.connectionId === connectionId &&
             tab.database === database &&
+            tab.schema === schema &&
             tab.table === table,
         );
         if (existing) {
@@ -603,6 +854,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         dirty: false,
         connectionId,
         database,
+        schema,
         table,
       };
       commitTabs([...tabsRef.current, tab]);
@@ -644,14 +896,15 @@ export function AppProvider({ children }: { children: ReactNode }) {
   );
 
   const openErDiagram = useCallback(
-    async (connectionId: string, database: string) => {
+    async (connectionId: string, database: string, schema: string) => {
       const runtime = await ensureConnected(connectionId);
       if (!runtime) return null;
       const existing = tabsRef.current.find(
         (tab): tab is ErDocTab =>
           tab.kind === "er-diagram" &&
           tab.connectionId === connectionId &&
-          tab.database === database,
+          tab.database === database &&
+          tab.schema === schema,
       );
       if (existing) {
         activate(existing.id);
@@ -660,10 +913,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
       const tab: ErDocTab = {
         id: newId("tab"),
         kind: "er-diagram",
-        title: `${database} — relationships`,
+        title: `${schema} — relationships`,
         dirty: false,
         connectionId,
         database,
+        schema,
       };
       commitTabs([...tabsRef.current, tab]);
       activate(tab.id);
@@ -725,7 +979,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
       refreshNamespaces,
       loadNamespace,
       reloadNamespace,
-      setNamespaceExpanded,
+      setDatabaseExpanded,
+      setSchemaExpanded,
       setConnectionExpanded,
       tabs,
       activeTabId,
@@ -754,6 +1009,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       appInfo,
       profileById,
       defaultDatabase,
+      defaultSchema,
     }),
     [
       profiles,
@@ -766,7 +1022,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
       refreshNamespaces,
       loadNamespace,
       reloadNamespace,
-      setNamespaceExpanded,
+      setDatabaseExpanded,
+      setSchemaExpanded,
       setConnectionExpanded,
       tabs,
       activeTabId,
@@ -793,6 +1050,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       appInfo,
       profileById,
       defaultDatabase,
+      defaultSchema,
     ],
   );
 

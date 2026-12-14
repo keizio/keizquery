@@ -259,19 +259,19 @@ fn comment_text(raw: &str) -> String {
 
 fn render_sql(
     dialect: Dialect,
-    database: &str,
+    schema: &str,
     table: &str,
     headers: &[String],
     rows: &[Vec<Cell>],
 ) -> AppResult<String> {
-    let target = query::qualify(dialect, database, table);
+    let target = query::qualify(dialect, schema, table);
     let columns: Vec<String> = headers
         .iter()
         .map(|c| query::quote_ident(dialect, c))
         .collect();
     let mut sql = format!(
         "-- keizquery export\n-- table: {}.{}\n-- rows: {}\n\n",
-        comment_text(database),
+        comment_text(schema),
         comment_text(table),
         rows.len()
     );
@@ -532,6 +532,7 @@ async fn collect_rows(
         state,
         &request.connection_id,
         &request.database,
+        &request.schema,
         &request.table,
     )
     .await?;
@@ -566,6 +567,7 @@ async fn collect_rows(
             state,
             &request.connection_id,
             &request.database,
+            &request.schema,
             &request.table,
             RowQuery {
                 limit: want,
@@ -589,7 +591,7 @@ async fn collect_rows(
 pub async fn export(state: &AppState, request: ExportRequest) -> AppResult<ExportResult> {
     let profile = sql_profile(state, &request.connection_id)?;
     check_format(&request.format)?;
-    ensure_target(&request.database, &request.table)?;
+    ensure_target(&request.schema, &request.table)?;
     let path = absolute_path(&request.path)?;
     let delimiter = if request.format == "csv" {
         Some(delimiter_byte(&request.delimiter)?)
@@ -619,7 +621,7 @@ pub async fn export(state: &AppState, request: ExportRequest) -> AppResult<Expor
         "xml" => render_xml(&headers, &rows)?,
         "sql" => render_sql(
             profile.dialect,
-            &request.database,
+            &request.schema,
             &request.table,
             &headers,
             &rows,
@@ -745,11 +747,12 @@ async fn create_table(
     state: &AppState,
     profile: &ConnectionProfile,
     database: &str,
+    schema: &str,
     design: &TableDesign,
 ) -> AppResult<()> {
-    let preview = ddl::build_ddl(profile.dialect, database, design, None)?;
+    let preview = ddl::build_ddl(profile.dialect, schema, design, None)?;
     for statement in preview.statements {
-        query::execute(state, &profile.id, database, &statement, None).await?;
+        query::execute(state, &profile.id, database, schema, &statement, None).await?;
     }
     Ok(())
 }
@@ -760,6 +763,7 @@ async fn insert_batch(
     state: &AppState,
     profile: &ConnectionProfile,
     database: &str,
+    schema: &str,
     table: &str,
     columns: &[String],
     rows: &[(usize, BTreeMap<String, Cell>)],
@@ -767,7 +771,7 @@ async fn insert_batch(
     if rows.is_empty() {
         return Ok(0);
     }
-    let target = query::qualify(profile.dialect, database, table);
+    let target = query::qualify(profile.dialect, schema, table);
     let cols: Vec<String> = columns
         .iter()
         .map(|c| query::quote_ident(profile.dialect, c))
@@ -787,7 +791,8 @@ async fn insert_batch(
         }
         let tuple = format!("({})", rendered.join(", "));
         if has_tuple && sql.len() + tuple.len() + 2 > MAX_STATEMENT_BYTES {
-            let result = query::execute(state, &profile.id, database, &sql, None).await?;
+            let result =
+                query::execute(state, &profile.id, database, schema, &sql, None).await?;
             affected += result.affected_rows;
             sql = prefix.clone();
             has_tuple = false;
@@ -799,7 +804,7 @@ async fn insert_batch(
         has_tuple = true;
     }
     if has_tuple {
-        let result = query::execute(state, &profile.id, database, &sql, None).await?;
+        let result = query::execute(state, &profile.id, database, schema, &sql, None).await?;
         affected += result.affected_rows;
     }
     Ok(affected)
@@ -818,6 +823,7 @@ async fn import_sql(
     state: &AppState,
     profile: &ConnectionProfile,
     database: &str,
+    schema: &str,
     path: &Path,
 ) -> AppResult<ImportResult> {
     let raw = fs::read_to_string(path)?;
@@ -831,7 +837,7 @@ async fn import_sql(
         if statement.trim().is_empty() {
             continue;
         }
-        match query::execute(state, &profile.id, database, &statement, None).await {
+        match query::execute(state, &profile.id, database, schema, &statement, None).await {
             Ok(res) => result.inserted += res.affected_rows as usize,
             Err(err) => {
                 result.errors.push(format!(
@@ -850,7 +856,7 @@ async fn import_sql(
 pub async fn import(state: &AppState, request: ImportRequest) -> AppResult<ImportResult> {
     let profile = sql_profile(state, &request.connection_id)?;
     check_format(&request.format)?;
-    ensure_target(&request.database, &request.table)?;
+    ensure_target(&request.schema, &request.table)?;
     if !matches!(request.mode.as_str(), "append" | "truncate") {
         return Err(AppError::validation(
             "Import mode must be append or truncate.",
@@ -866,7 +872,7 @@ pub async fn import(state: &AppState, request: ImportRequest) -> AppResult<Impor
     ensure_writable(&profile)?;
 
     if request.format == "sql" {
-        return import_sql(state, &profile, &request.database, &path).await;
+        return import_sql(state, &profile, &request.database, &request.schema, &path).await;
     }
 
     let delimiter = if request.format == "csv" {
@@ -879,6 +885,7 @@ pub async fn import(state: &AppState, request: ImportRequest) -> AppResult<Impor
         state,
         &profile.id,
         &request.database,
+        &request.schema,
         &request.table,
     )
     .await
@@ -914,7 +921,14 @@ pub async fn import(state: &AppState, request: ImportRequest) -> AppResult<Impor
                 (Some(schema), _) => schema.columns.iter().map(|c| c.name.clone()).collect(),
                 (None, true) => {
                     let design = infer_design(&request.table, &create_headers, &rows)?;
-                    create_table(state, &profile, &request.database, &design).await?;
+                    create_table(
+                        state,
+                        &profile,
+                        &request.database,
+                        &request.schema,
+                        &design,
+                    )
+                    .await?;
                     result.created_table = true;
                     design.columns.iter().map(|c| c.name.clone()).collect()
                 }
@@ -951,7 +965,14 @@ pub async fn import(state: &AppState, request: ImportRequest) -> AppResult<Impor
                 (Some(schema), _) => schema.columns.iter().map(|c| c.name.clone()).collect(),
                 (None, true) => {
                     let design = infer_design(&request.table, &headers, &rows)?;
-                    create_table(state, &profile, &request.database, &design).await?;
+                    create_table(
+                        state,
+                        &profile,
+                        &request.database,
+                        &request.schema,
+                        &design,
+                    )
+                    .await?;
                     result.created_table = true;
                     design.columns.iter().map(|c| c.name.clone()).collect()
                 }
@@ -990,7 +1011,14 @@ pub async fn import(state: &AppState, request: ImportRequest) -> AppResult<Impor
                         })
                         .collect();
                     let design = infer_design(&request.table, &keys, &samples)?;
-                    create_table(state, &profile, &request.database, &design).await?;
+                    create_table(
+                        state,
+                        &profile,
+                        &request.database,
+                        &request.schema,
+                        &design,
+                    )
+                    .await?;
                     result.created_table = true;
                     design.columns.iter().map(|c| c.name.clone()).collect()
                 }
@@ -1020,11 +1048,12 @@ pub async fn import(state: &AppState, request: ImportRequest) -> AppResult<Impor
     };
 
     if request.mode == "truncate" {
-        let target = query::qualify(profile.dialect, &request.database, &request.table);
+        let target = query::qualify(profile.dialect, &request.schema, &request.table);
         query::execute(
             state,
             &profile.id,
             &request.database,
+            &request.schema,
             &format!("TRUNCATE TABLE {target}"),
             None,
         )
@@ -1036,6 +1065,7 @@ pub async fn import(state: &AppState, request: ImportRequest) -> AppResult<Impor
             state,
             &profile,
             &request.database,
+            &request.schema,
             &request.table,
             &target_columns,
             batch,
@@ -1051,6 +1081,7 @@ pub async fn import(state: &AppState, request: ImportRequest) -> AppResult<Impor
                         state,
                         &profile,
                         &request.database,
+                        &request.schema,
                         &request.table,
                         &target_columns,
                         &one,

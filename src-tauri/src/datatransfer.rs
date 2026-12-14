@@ -66,6 +66,7 @@ async fn insert_rows(
     state: &AppState,
     connection_id: &str,
     database: &str,
+    schema: &str,
     table: &str,
     dialect: Dialect,
     columns: &[String],
@@ -74,7 +75,7 @@ async fn insert_rows(
     if rows.is_empty() {
         return Ok(0);
     }
-    let target = query::qualify(dialect, database, table);
+    let target = query::qualify(dialect, schema, table);
     let cols: Vec<String> = columns
         .iter()
         .map(|c| query::quote_ident(dialect, c))
@@ -95,7 +96,7 @@ async fn insert_rows(
         cols.join(", "),
         tuples.join(", ")
     );
-    let result = query::execute(state, connection_id, database, &sql, None).await?;
+    let result = query::execute(state, connection_id, database, schema, &sql, None).await?;
     Ok(result.affected_rows)
 }
 
@@ -129,6 +130,7 @@ pub async fn transfer(
         state,
         &request.source_connection_id,
         &request.source_database,
+        &request.source_schema,
         &request.source_table,
     )
     .await?;
@@ -138,6 +140,7 @@ pub async fn transfer(
         state,
         &request.target_connection_id,
         &request.target_database,
+        &request.target_schema,
         &request.target_table,
     )
     .await;
@@ -156,12 +159,13 @@ pub async fn transfer(
                 )));
             }
             let design = design_from(&source_schema, &request.target_table, target.dialect);
-            let preview = ddl::build_ddl(target.dialect, &request.target_database, &design, None)?;
+            let preview = ddl::build_ddl(target.dialect, &request.target_schema, &design, None)?;
             for st in &preview.statements {
                 query::execute(
                     state,
                     &request.target_connection_id,
                     &request.target_database,
+                    &request.target_schema,
                     st,
                     None,
                 )
@@ -202,13 +206,14 @@ pub async fn transfer(
     if request.mode == "truncate" {
         let target_table = query::qualify(
             target.dialect,
-            &request.target_database,
+            &request.target_schema,
             &request.target_table,
         );
         query::execute(
             state,
             &request.target_connection_id,
             &request.target_database,
+            &request.target_schema,
             &format!("TRUNCATE TABLE {target_table}"),
             None,
         )
@@ -241,6 +246,7 @@ pub async fn transfer(
             state,
             &request.source_connection_id,
             &request.source_database,
+            &request.source_schema,
             &request.source_table,
             RowQuery {
                 limit: PAGE,
@@ -271,6 +277,7 @@ pub async fn transfer(
                 state,
                 &request.target_connection_id,
                 &request.target_database,
+                &request.target_schema,
                 &request.target_table,
                 target.dialect,
                 &target_columns,
@@ -286,6 +293,7 @@ pub async fn transfer(
                             state,
                             &request.target_connection_id,
                             &request.target_database,
+                            &request.target_schema,
                             &request.target_table,
                             target.dialect,
                             &target_columns,

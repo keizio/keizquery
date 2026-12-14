@@ -36,8 +36,10 @@ cannot open a database connection, read a password, or call a shell directly.
   No password is ever written there.
 - Passwords go to the OS keychain (`keyring` crate, service `com.keiz.query`,
   account = profile id). MariaDB and PostgreSQL use their own entries.
-- The pool cache is keyed by profile id and rebuilt after 10 minutes idle. It is
-  dropped on disconnect and on profile delete.
+- The pool cache is keyed by profile id on MySQL/MariaDB/MongoDB and by
+  `(profile id, database)` on PostgreSQL, so each accessible database gets its
+  own lazy pool. Entries are closed after 10 minutes idle and on disconnect,
+  profile delete, or before `DROP DATABASE`.
 - `readOnly` is enforced in Rust for queries, grid writes, DDL and import — the
   UI flag is a second gate, not the gate.
 
@@ -97,8 +99,12 @@ real binds with per-column typing later without changing the contract.
 - PostgreSQL: `information_schema` for columns/PKs, `pg_index` and
   `pg_constraint` for indexes and foreign keys (correct for expression and
   composite indexes).
-- PostgreSQL "database" in the API means schema; the connection's database is
-  fixed at connect time. The UI labels it "schema".
+- PostgreSQL browsers are `connection → database → schema → objects`. The API
+  takes both `database` (a `pg_database` name) and `schema` (its namespace).
+  Expanding a database lists its schemas lazily; expanding a schema lists its
+  objects. MySQL/MariaDB/MongoDB keep one level and pass the database as
+  `schema`. `execute_query` sets `search_path` to the selected schema on the
+  pooled connection before running the script.
 - The designer is a pure data model. `build_ddl` diffs it against the live
   schema and returns statements plus warnings. Apply runs exactly the previewed
   statements; a failure reports the statement index and text.
@@ -129,6 +135,8 @@ CLI works without a password on the command line or in shell history.
 - No ER canvas, data sync, scheduler, user management, Excel/XML.
 - PostgreSQL arrays/composites and MySQL spatial values render as text/marked
   values rather than structured editors.
+- PostgreSQL backup/restore, schema compare and ER remain schema-scoped; a
+  whole-database dump across every schema is not implemented.
 - Query results are buffered in memory, capped at 5000 rows.
 - Import creates text columns only when asked to infer a table.
 - The terminal is local, not a remote shell.

@@ -45,7 +45,7 @@ function literal(dialect: Dialect, filter: Filter): string {
 
 export function QueryBuilder({
   dialect,
-  database,
+  schema,
   tables,
   onInsert,
   onRun,
@@ -53,6 +53,7 @@ export function QueryBuilder({
 }: {
   dialect: Dialect;
   database: string;
+  schema: string;
   tables: BuilderTable[];
   onInsert: (sql: string) => void;
   onRun: (sql: string) => void;
@@ -98,7 +99,7 @@ export function QueryBuilder({
 
   const sql = useMemo(() => {
     if (!base) return "";
-    const from = `${qualify(dialect, database, base)} AS t0`;
+    const from = `${qualify(dialect, schema, base)} AS t0`;
     const selects =
       selected.size > 0
         ? Array.from(selected)
@@ -109,7 +110,7 @@ export function QueryBuilder({
       .filter((join) => join.table && join.left && join.right)
       .map((join, index) => {
         const alias = `t${index + 1}`;
-        return `\n${join.kind} JOIN ${qualify(dialect, database, join.table)} AS ${alias} ON t0.${quoteIdent(dialect, join.left)} = ${alias}.${quoteIdent(dialect, join.right)}`;
+        return `\n${join.kind} JOIN ${qualify(dialect, schema, join.table)} AS ${alias} ON t0.${quoteIdent(dialect, join.left)} = ${alias}.${quoteIdent(dialect, join.right)}`;
       })
       .join("");
     const filterSql = filters
@@ -141,7 +142,7 @@ export function QueryBuilder({
     const capped = Number(limit);
     const limitSql = Number.isInteger(capped) && capped > 0 ? `\nLIMIT ${capped}` : "";
     return `SELECT ${selects}\nFROM ${from}${joinSql}\n${filterSql ? `WHERE ${filterSql}` : ""}${order}${limitSql}`.replace(/\n\n/g, "\n");
-  }, [base, columns, database, dialect, filters, joins, limit, orderBy, orderDir, selected, tables]);
+  }, [base, columns, dialect, filters, joins, limit, orderBy, orderDir, schema, selected, tables]);
 
   return (
     <div className="builder">

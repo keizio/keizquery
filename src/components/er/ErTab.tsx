@@ -50,7 +50,7 @@ export function ErTab({ tab }: { tab: ErDocTab }) {
     setLoading(true);
     setError(null);
     try {
-      const next = await getSchemaGraph(tab.connectionId, tab.database);
+      const next = await getSchemaGraph(tab.connectionId, tab.database, tab.schema);
       setGraph(next);
       layout(next);
     } catch (caught) {
@@ -58,7 +58,7 @@ export function ErTab({ tab }: { tab: ErDocTab }) {
     } finally {
       setLoading(false);
     }
-  }, [layout, tab.connectionId, tab.database]);
+  }, [layout, tab.connectionId, tab.database, tab.schema]);
 
   useEffect(() => {
     void load();
@@ -102,7 +102,7 @@ export function ErTab({ tab }: { tab: ErDocTab }) {
   const exportSvg = () => {
     if (!svgRef.current) return;
     const markup = `<?xml version="1.0" encoding="UTF-8"?>\n${svgRef.current.outerHTML}`;
-    download(new Blob([markup], { type: "image/svg+xml" }), `${tab.database}-relationships.svg`);
+    download(new Blob([markup], { type: "image/svg+xml" }), `${tab.schema}-relationships.svg`);
   };
 
   const exportPng = () => {
@@ -119,7 +119,7 @@ export function ErTab({ tab }: { tab: ErDocTab }) {
       context.fillRect(0, 0, canvas.width, canvas.height);
       context.drawImage(image, 0, 0);
       canvas.toBlob((blob) => {
-        if (blob) download(blob, `${tab.database}-relationships.png`);
+        if (blob) download(blob, `${tab.schema}-relationships.png`);
       });
     };
     image.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(markup)}`;
@@ -168,7 +168,9 @@ export function ErTab({ tab }: { tab: ErDocTab }) {
         <span className="doc-context">
           <span className="doc-context-name">{profile?.name ?? "Connection"}</span>
           <span className="doc-context-sep">/</span>
-          <span className="mono">{tab.database}</span>
+          <span className="mono">
+              {tab.schema === tab.database ? tab.database : `${tab.database} / ${tab.schema}`}
+            </span>
           <span className="mini-badge">read-only</span>
         </span>
         <span className="spacer" />
@@ -197,7 +199,7 @@ export function ErTab({ tab }: { tab: ErDocTab }) {
           height={Math.max(700, maxY + 80) * zoom}
           viewBox={`0 0 ${Math.max(1200, maxX + 80)} ${Math.max(700, maxY + 80)}`}
           role="img"
-          aria-label={`Relationship diagram for ${tab.database}`}
+          aria-label={`Relationship diagram for ${tab.database}.${tab.schema}`}
         >
           <defs>
             <marker id="er-arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">

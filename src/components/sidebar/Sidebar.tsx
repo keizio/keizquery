@@ -32,8 +32,10 @@ import clsx from "clsx";
 import {
   backupDatabase,
   createDatabase as createSqlDatabase,
+  createSchema as createSqlSchema,
   deleteConnection,
   dropDatabase as dropSqlDatabase,
+  dropSchema as dropSqlSchema,
   mongoCreateCollection,
   mongoCreateDatabase,
   mongoDropCollection,
@@ -47,7 +49,7 @@ import {
 } from "../../lib/ipc";
 import { DIALECTS } from "../../lib/dialect";
 import { copyText } from "../../lib/clipboard";
-import { useApp, type ConnectionRuntime } from "../../state/app";
+import { useApp, type ConnectionRuntime, type NamespaceEntry } from "../../state/app";
 import { useToast } from "../ui/Toast";
 import { ContextMenu, type MenuItem } from "../ui/ContextMenu";
 import { ConfirmDialog } from "../ui/ConfirmDialog";
@@ -72,15 +74,28 @@ interface TransferState {
   mode: "import" | "export";
   connectionId: string;
   database: string;
+  schema: string;
   table: string | null;
 }
 
 interface DropTarget {
   connectionId: string;
   database: string;
+  schema: string;
   name: string;
   kind: "table" | "collection";
   view?: boolean;
+}
+
+interface DropDatabaseTarget {
+  connectionId: string;
+  database: string;
+}
+
+interface DropSchemaTarget {
+  connectionId: string;
+  database: string;
+  schema: string;
 }
 
 const GROUP_ORDER = ["table", "view", "collection"] as const;
@@ -136,8 +151,11 @@ export function Sidebar() {
     disconnect,
     refreshNamespaces,
     loadNamespace,
-    setNamespaceExpanded,
+    setDatabaseExpanded,
+    setSchemaExpanded,
     setConnectionExpanded,
+    defaultDatabase,
+    defaultSchema,
     openQueryTab,
     openTableData,
     openDesigner,
@@ -148,8 +166,8 @@ export function Sidebar() {
   } = useApp();
   const { notify } = useToast();
 
-  const namespaceWord = (connectionId: string): "database" | "schema" =>
-    runtimes[connectionId]?.profile.dialect === "postgres" ? "schema" : "database";
+  const isPostgres = (connectionId: string): boolean =>
+    runtimes[connectionId]?.profile.dialect === "postgres";
 
   const [filter, setFilter] = useState("");
   const [dialog, setDialog] = useState<{ profile: ConnectionProfile | null } | null>(null);
@@ -158,15 +176,14 @@ export function Sidebar() {
   const [deleting, setDeleting] = useState(false);
   const [dropTarget, setDropTarget] = useState<DropTarget | null>(null);
   const [dropping, setDropping] = useState(false);
-  const [dropDatabase, setDropDatabase] = useState<{
-    connectionId: string;
-    database: string;
-  } | null>(null);
+  const [dropDatabase, setDropDatabase] = useState<DropDatabaseTarget | null>(null);
+  const [dropSchema, setDropSchema] = useState<DropSchemaTarget | null>(null);
   const [droppingDatabase, setDroppingDatabase] = useState(false);
   const [transfer, setTransfer] = useState<TransferState | null>(null);
   const [transferTable, setTransferTable] = useState<{
     connectionId: string;
     database: string;
+    schema: string;
     table: string;
   } | null>(null);
   const [createCollection, setCreateCollection] = useState<{
@@ -179,6 +196,13 @@ export function Sidebar() {
   const [createDatabase, setCreateDatabase] = useState<{
     connectionId: string;
   } | null>(null);
+  const [createSchema, setCreateSchema] = useState<{
+    connectionId: string;
+    database: string;
+  } | null>(null);
+  const [newSchemaName, setNewSchemaName] = useState("");
+  const [createSchemaError, setCreateSchemaError] = useState<string | null>(null);
+  const [creatingSchema, setCreatingSchema] = useState(false);
   const [newDatabaseName, setNewDatabaseName] = useState("");
   const [newDatabaseCollection, setNewDatabaseCollection] = useState("collection");
   const [createDatabaseError, setCreateDatabaseError] = useState<string | null>(null);
@@ -194,17 +218,28 @@ export function Sidebar() {
   const [compare, setCompare] = useState<{
     connectionId: string;
     database: string;
+    schema: string;
     table: string;
   } | null>(null);
   const [schemaCompare, setSchemaCompare] = useState<{
     connectionId: string;
     database: string;
+    schema: string;
   } | null>(null);
-  const [jobs, setJobs] = useState<{ connectionId: string; database: string } | null>(null);
-  const [users, setUsers] = useState<{ connectionId: string; database: string } | null>(null);
+  const [jobs, setJobs] = useState<{
+    connectionId: string;
+    database: string;
+    schema: string;
+  } | null>(null);
+  const [users, setUsers] = useState<{
+    connectionId: string;
+    database: string;
+    schema: string;
+  } | null>(null);
   const [restore, setRestore] = useState<{
     connectionId: string;
     database: string;
+    schema: string;
     path: string;
   } | null>(null);
   const [restoring, setRestoring] = useState(false);
@@ -272,12 +307,12 @@ export function Sidebar() {
       ...(connected
         ? [
             {
-              label: "Refresh namespaces",
+              label: "Refresh databases",
               icon: <RefreshCw size={13} />,
               onSelect: () => void refreshNamespaces(runtime.profile.id),
             },
             {
-              label: `New ${namespaceWord(runtime.profile.id)}…`,
+              label: "New database…",
               icon: <DatabasePlus size={13} />,
               disabled: runtime.profile.readOnly,
               hint: runtime.profile.readOnly ? "Read-only connection" : undefined,
@@ -292,11 +327,9 @@ export function Sidebar() {
         disabled:
           runtime.status === "connecting" || runtime.profile.dialect === "mongodb",
         onSelect: () => {
-          const db =
-            runtime.info?.databases[0] ??
-            runtime.profile.database ??
-            (runtime.profile.dialect === "postgres" ? "public" : null);
-          void openQueryTab(runtime.profile.id, db, "");
+          const db = defaultDatabase(runtime.profile.id);
+          const schema = db ? defaultSchema(runtime.profile.id, db) : null;
+          void openQueryTab(runtime.profile.id, db, schema, "");
         },
       },
       {
@@ -309,20 +342,26 @@ export function Sidebar() {
             {
               label: "Scheduled jobs…",
               icon: <CalendarClock size={13} />,
-              onSelect: () =>
+              onSelect: () => {
+                const db = defaultDatabase(runtime.profile.id) ?? "";
                 setJobs({
                   connectionId: runtime.profile.id,
-                  database: runtime.info?.databases[0] ?? "",
-                }),
+                  database: db,
+                  schema: db ? defaultSchema(runtime.profile.id, db) ?? "public" : "public",
+                });
+              },
             },
             {
               label: "Users & roles…",
               icon: <Users size={13} />,
-              onSelect: () =>
+              onSelect: () => {
+                const db = defaultDatabase(runtime.profile.id) ?? "";
                 setUsers({
                   connectionId: runtime.profile.id,
-                  database: runtime.info?.databases[0] ?? "",
-                }),
+                  database: db,
+                  schema: db ? defaultSchema(runtime.profile.id, db) ?? "public" : "public",
+                });
+              },
             },
           ]
         : []),
@@ -341,100 +380,138 @@ export function Sidebar() {
     ];
   };
 
-  const namespaceItems = (
+  const databaseItems = (
     runtime: ConnectionRuntime,
     database: string,
   ): MenuItem[] => {
     const mongo = runtime.profile.dialect === "mongodb";
-    return [
+    const pg = runtime.profile.dialect === "postgres";
+    const schema = pg
+      ? defaultSchema(runtime.profile.id, database) ?? "public"
+      : database;
+    const items: MenuItem[] = [
       {
         label: "New query",
         icon: <FilePlus size={13} />,
         disabled: mongo,
-        onSelect: () => void openQueryTab(runtime.profile.id, database, ""),
+        onSelect: () => void openQueryTab(runtime.profile.id, database, schema, ""),
       },
-      mongo
-        ? {
-            label: "New collection",
-            icon: <DatabasePlus size={13} />,
-            disabled: runtime.profile.readOnly,
-            hint: runtime.profile.readOnly ? "Read-only connection" : undefined,
-            title: runtime.profile.readOnly ? "Read-only connection" : undefined,
-            onSelect: () => {
-              setNewCollectionName("");
-              setNewCollectionError(null);
-              setCreateCollection({
-                connectionId: runtime.profile.id,
-                database,
-              });
-            },
-          }
-        : {
-            label: "New table",
-            icon: <DatabasePlus size={13} />,
-            disabled: runtime.profile.readOnly,
-            onSelect: () => void openDesigner(runtime.profile.id, database, null),
-          },
-      {
-        label: "Import data…",
-        icon: <Upload size={13} />,
-        disabled: mongo || runtime.profile.readOnly,
-        onSelect: () =>
-          setTransfer({
-            mode: "import",
+    ];
+    if (pg) {
+      items.push({
+        label: "New schema…",
+        icon: <DatabasePlus size={13} />,
+        disabled: runtime.profile.readOnly,
+        hint: runtime.profile.readOnly ? "Read-only connection" : undefined,
+        title: runtime.profile.readOnly ? "Read-only connection" : undefined,
+        onSelect: () => {
+          setNewSchemaName("");
+          setCreateSchemaError(null);
+          setCreateSchema({ connectionId: runtime.profile.id, database });
+        },
+      });
+    } else if (mongo) {
+      items.push({
+        label: "New collection",
+        icon: <DatabasePlus size={13} />,
+        disabled: runtime.profile.readOnly,
+        hint: runtime.profile.readOnly ? "Read-only connection" : undefined,
+        title: runtime.profile.readOnly ? "Read-only connection" : undefined,
+        onSelect: () => {
+          setNewCollectionName("");
+          setNewCollectionError(null);
+          setCreateCollection({
             connectionId: runtime.profile.id,
             database,
-            table: null,
-          }),
-      },
-      ...(!mongo
-        ? [
-            {
-              label: "Compare schema…",
-              icon: <GitCompare size={13} />,
-              onSelect: () =>
-                setSchemaCompare({ connectionId: runtime.profile.id, database }),
-            },
-            {
-              label: "Show relationships",
-              icon: <Network size={13} />,
-              onSelect: () => void openErDiagram(runtime.profile.id, database),
-            },
-            {
-              label: "Backup database…",
-              icon: <Download size={13} />,
-              onSelect: () => void runBackup(runtime.profile.id, database),
-            },
-            {
-              label: "Restore database…",
-              icon: <Upload size={13} />,
-              disabled: runtime.profile.readOnly,
-              hint: runtime.profile.readOnly ? "Read-only connection" : undefined,
-              onSelect: () => void chooseRestore(runtime.profile.id, database),
-            },
-          ]
-        : []),
+          });
+        },
+      });
+    } else {
+      items.push({
+        label: "New table",
+        icon: <DatabasePlus size={13} />,
+        disabled: runtime.profile.readOnly,
+        onSelect: () => void openDesigner(runtime.profile.id, database, schema, null),
+      });
+    }
+    if (!pg) {
+      items.push(
+        {
+          label: "Import data…",
+          icon: <Upload size={13} />,
+          disabled: mongo || runtime.profile.readOnly,
+          onSelect: () =>
+            setTransfer({
+              mode: "import",
+              connectionId: runtime.profile.id,
+              database,
+              schema,
+              table: null,
+            }),
+        },
+      );
+    }
+    if (!mongo) {
+      if (!pg) {
+        items.push(
+          {
+            label: "Compare schema…",
+            icon: <GitCompare size={13} />,
+            onSelect: () =>
+              setSchemaCompare({
+                connectionId: runtime.profile.id,
+                database,
+                schema,
+              }),
+          },
+          {
+            label: "Show relationships",
+            icon: <Network size={13} />,
+            onSelect: () =>
+              void openErDiagram(runtime.profile.id, database, schema),
+          },
+          {
+            label: "Backup database…",
+            icon: <Download size={13} />,
+            onSelect: () => void runBackup(runtime.profile.id, database, schema),
+          },
+          {
+            label: "Restore database…",
+            icon: <Upload size={13} />,
+            disabled: runtime.profile.readOnly,
+            hint: runtime.profile.readOnly ? "Read-only connection" : undefined,
+            onSelect: () =>
+              void chooseRestore(runtime.profile.id, database, schema),
+          },
+        );
+      } else {
+        items.push({
+          label: "Refresh schemas",
+          icon: <RefreshCw size={13} />,
+          onSelect: () =>
+            void loadNamespace(runtime.profile.id, database, null, true),
+        });
+      }
+    }
+    items.push(
       {
         label: "Refresh",
         icon: <RefreshCw size={13} />,
-        onSelect: () => void loadNamespace(runtime.profile.id, database, true),
+        onSelect: () =>
+          void loadNamespace(
+            runtime.profile.id,
+            database,
+            pg ? null : database,
+            true,
+          ),
       },
       { label: "", separator: true },
       {
-        label: `Drop ${namespaceWord(runtime.profile.id)}…`,
+        label: "Drop database…",
         icon: <Trash size={13} />,
         danger: true,
         disabled: runtime.profile.readOnly || isSystemDatabase(database),
-        hint: isSystemDatabase(database)
-          ? "System database"
-          : runtime.profile.readOnly
-            ? "Read-only connection"
-            : undefined,
-        title: isSystemDatabase(database)
-          ? "System database — cannot be dropped from this client"
-          : runtime.profile.readOnly
-            ? "Read-only connection"
-            : undefined,
+        hint: isSystemDatabase(database) ? "System database" : undefined,
         onSelect: () =>
           setDropDatabase({
             connectionId: runtime.profile.id,
@@ -442,16 +519,101 @@ export function Sidebar() {
           }),
       },
       {
-        label: `Copy ${runtime.info?.namespaceLabel ?? "database"} name`,
+        label: "Copy database name",
         icon: <Copy size={13} />,
         onSelect: () => void copy(database),
       },
+    );
+    return items;
+  };
+
+  const schemaItems = (
+    runtime: ConnectionRuntime,
+    database: string,
+    schema: string,
+  ): MenuItem[] => {
+    const items: MenuItem[] = [
+      {
+        label: "New query",
+        icon: <FilePlus size={13} />,
+        onSelect: () => void openQueryTab(runtime.profile.id, database, schema, ""),
+      },
+      {
+        label: "New table",
+        icon: <DatabasePlus size={13} />,
+        disabled: runtime.profile.readOnly,
+        onSelect: () =>
+          void openDesigner(runtime.profile.id, database, schema, null),
+      },
+      {
+        label: "Import data…",
+        icon: <Upload size={13} />,
+        disabled: runtime.profile.readOnly,
+        onSelect: () =>
+          setTransfer({
+            mode: "import",
+            connectionId: runtime.profile.id,
+            database,
+            schema,
+            table: null,
+          }),
+      },
+      {
+        label: "Compare schema…",
+        icon: <GitCompare size={13} />,
+        onSelect: () =>
+          setSchemaCompare({
+            connectionId: runtime.profile.id,
+            database,
+            schema,
+          }),
+      },
+      {
+        label: "Show relationships",
+        icon: <Network size={13} />,
+        onSelect: () => void openErDiagram(runtime.profile.id, database, schema),
+      },
+      {
+        label: "Backup schema…",
+        icon: <Download size={13} />,
+        onSelect: () => void runBackup(runtime.profile.id, database, schema),
+      },
+      {
+        label: "Restore schema…",
+        icon: <Upload size={13} />,
+        disabled: runtime.profile.readOnly,
+        onSelect: () =>
+          void chooseRestore(runtime.profile.id, database, schema),
+      },
+      {
+        label: "Refresh objects",
+        icon: <RefreshCw size={13} />,
+        onSelect: () =>
+          void loadNamespace(runtime.profile.id, database, schema, true),
+      },
+      { label: "", separator: true },
+      {
+        label: "Drop schema…",
+        icon: <Trash size={13} />,
+        danger: true,
+        disabled: runtime.profile.readOnly || isSystemDatabase(schema),
+        hint: isSystemDatabase(schema) ? "System schema" : undefined,
+        onSelect: () =>
+          setDropSchema({ connectionId: runtime.profile.id, database, schema }),
+      },
+      {
+        label: "Copy schema name",
+        icon: <Copy size={13} />,
+        onSelect: () => void copy(schema),
+      },
     ];
+    return items;
   };
 
   const objectItems = (
     runtime: ConnectionRuntime,
     database: string,
+    schema: string,
     object: DbObject,
   ): MenuItem[] => {
     const mongo = object.kind === "collection";
@@ -467,6 +629,7 @@ export function Sidebar() {
             : openTableData(
                 runtime.profile.id,
                 database,
+                schema,
                 object.name,
                 object.kind === "view" ? "view" : "table",
               )),
@@ -477,7 +640,7 @@ export function Sidebar() {
               label: "Design table",
               icon: <Pencil size={13} />,
               disabled: object.kind === "view",
-              onSelect: () => void openDesigner(runtime.profile.id, database, object.name),
+              onSelect: () => void openDesigner(runtime.profile.id, database, schema, object.name),
             },
             {
               label: "Compare data…",
@@ -487,6 +650,7 @@ export function Sidebar() {
                 setCompare({
                   connectionId: runtime.profile.id,
                   database,
+                  schema,
                   table: object.name,
                 }),
             },
@@ -496,7 +660,7 @@ export function Sidebar() {
         label: "New query",
         icon: <FilePlus size={13} />,
         disabled: mongo,
-        onSelect: () => void openQueryTab(runtime.profile.id, database, ""),
+        onSelect: () => void openQueryTab(runtime.profile.id, database, schema, ""),
       },
       {
         label: "Copy name",
@@ -514,6 +678,7 @@ export function Sidebar() {
                   mode: "import" as const,
                   connectionId: runtime.profile.id,
                   database,
+                  schema,
                   table: object.name,
                 }),
             },
@@ -525,6 +690,7 @@ export function Sidebar() {
                   mode: "export" as const,
                   connectionId: runtime.profile.id,
                   database,
+                  schema,
                   table: object.name,
                 }),
             },
@@ -535,6 +701,7 @@ export function Sidebar() {
                 setTransferTable({
                   connectionId: runtime.profile.id,
                   database,
+                  schema,
                   table: object.name,
                 }),
             },
@@ -572,6 +739,7 @@ export function Sidebar() {
           setDropTarget({
             connectionId: runtime.profile.id,
             database,
+            schema,
             name: object.name,
             kind: mongo ? "collection" : "table",
             view: mongo && isView,
@@ -591,11 +759,21 @@ export function Sidebar() {
           dropTarget.name,
         );
       } else {
-        await dropTable(dropTarget.connectionId, dropTarget.database, dropTarget.name);
+        await dropTable(
+          dropTarget.connectionId,
+          dropTarget.database,
+          dropTarget.schema,
+          dropTarget.name,
+        );
       }
       notify(`Dropped ${dropTarget.name}.`, "success");
       setDropTarget(null);
-      await loadNamespace(dropTarget.connectionId, dropTarget.database, true);
+      await loadNamespace(
+        dropTarget.connectionId,
+        dropTarget.database,
+        isPostgres(dropTarget.connectionId) ? dropTarget.schema : null,
+        true,
+      );
       if (dropTarget.kind === "collection") {
         // The last collection removing its database must also remove the node.
         await refreshNamespaces(dropTarget.connectionId);
@@ -625,10 +803,7 @@ export function Sidebar() {
       } else {
         await dropSqlDatabase(dropDatabase.connectionId, dropDatabase.database);
       }
-      notify(
-        `Dropped ${namespaceWord(dropDatabase.connectionId)} ${dropDatabase.database}.`,
-        "success",
-      );
+      notify(`Dropped database ${dropDatabase.database}.`, "success");
       setDropDatabase(null);
       await refreshNamespaces(dropDatabase.connectionId);
     } catch (error) {
@@ -640,6 +815,25 @@ export function Sidebar() {
       } else {
         notify("Could not drop the database.", "error", ipcError.message);
       }
+    } finally {
+      setDroppingDatabase(false);
+    }
+  };
+
+  const runDropSchema = async () => {
+    if (!dropSchema || droppingDatabase) return;
+    setDroppingDatabase(true);
+    try {
+      await dropSqlSchema(
+        dropSchema.connectionId,
+        dropSchema.database,
+        dropSchema.schema,
+      );
+      notify(`Dropped schema ${dropSchema.schema}.`, "success");
+      setDropSchema(null);
+      await loadNamespace(dropSchema.connectionId, dropSchema.database, null, true);
+    } catch (error) {
+      notify("Could not drop the schema.", "error", toIpcError(error).message);
     } finally {
       setDroppingDatabase(false);
     }
@@ -660,17 +854,22 @@ export function Sidebar() {
     }
   };
 
-  const runBackup = async (connectionId: string, database: string) => {
+  const runBackup = async (
+    connectionId: string,
+    database: string,
+    schema: string,
+  ) => {
     try {
       const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-");
       const path = await save({
-        defaultPath: `${database}-${stamp}.sql`,
+        defaultPath: `${schema === database ? database : `${database}-${schema}`}-${stamp}.sql`,
         filters: [{ name: "SQL dump", extensions: ["sql"] }],
       });
       if (!path) return;
       const result = await backupDatabase({
         connectionId,
         database,
+        schema,
         path,
         includeSchema: true,
         includeData: true,
@@ -685,14 +884,18 @@ export function Sidebar() {
     }
   };
 
-  const chooseRestore = async (connectionId: string, database: string) => {
+  const chooseRestore = async (
+    connectionId: string,
+    database: string,
+    schema: string,
+  ) => {
     try {
       const path = await open({
         multiple: false,
         directory: false,
         filters: [{ name: "SQL dump", extensions: ["sql"] }],
       });
-      if (typeof path === "string") setRestore({ connectionId, database, path });
+      if (typeof path === "string") setRestore({ connectionId, database, schema, path });
     } catch (error) {
       notify("Could not open the file picker.", "error", String(error));
     }
@@ -705,6 +908,7 @@ export function Sidebar() {
       const result = await restoreDatabase({
         connectionId: restore.connectionId,
         database: restore.database,
+        schema: restore.schema,
         path: restore.path,
       });
       notify(
@@ -715,7 +919,12 @@ export function Sidebar() {
         result.errors[0],
       );
       setRestore(null);
-      await loadNamespace(restore.connectionId, restore.database, true);
+      await loadNamespace(
+        restore.connectionId,
+        restore.database,
+        restore.schema,
+        true,
+      );
     } catch (error) {
       notify("Restore failed.", "error", toIpcError(error).message);
       setRestore(null);
@@ -741,7 +950,12 @@ export function Sidebar() {
       );
       notify(`Created ${name}.`, "success");
       setCreateCollection(null);
-      await loadNamespace(createCollection.connectionId, createCollection.database, true);
+      await loadNamespace(
+        createCollection.connectionId,
+        createCollection.database,
+        createCollection.database,
+        true,
+      );
     } catch (error) {
       setNewCollectionError(toIpcError(error).message);
     } finally {
@@ -781,17 +995,40 @@ export function Sidebar() {
       }
       setCreateDatabase(null);
       notify(
-        `Created ${namespaceWord(createDatabase.connectionId)} ${database}.`,
+        `Created database ${database}.`,
         "success",
       );
       setConnectionExpanded(createDatabase.connectionId, true);
       await refreshNamespaces(createDatabase.connectionId);
-      await loadNamespace(createDatabase.connectionId, database, true);
-      setNamespaceExpanded(createDatabase.connectionId, database, true);
+      await loadNamespace(createDatabase.connectionId, database, null, true);
+      setDatabaseExpanded(createDatabase.connectionId, database, true);
     } catch (error) {
       setCreateDatabaseError(toIpcError(error).message);
     } finally {
       setCreatingDatabase(false);
+    }
+  };
+
+  const runCreateSchema = async () => {
+    if (!createSchema || creatingSchema) return;
+    const schema = newSchemaName.trim();
+    const problem = databaseNameProblem(schema);
+    if (problem) {
+      setCreateSchemaError(problem);
+      return;
+    }
+    setCreatingSchema(true);
+    try {
+      await createSqlSchema(createSchema.connectionId, createSchema.database, schema);
+      notify(`Created schema ${schema}.`, "success");
+      setCreateSchema(null);
+      await loadNamespace(createSchema.connectionId, createSchema.database, null, true);
+      setDatabaseExpanded(createSchema.connectionId, createSchema.database, true);
+      setSchemaExpanded(createSchema.connectionId, createSchema.database, schema, true);
+    } catch (error) {
+      setCreateSchemaError(toIpcError(error).message);
+    } finally {
+      setCreatingSchema(false);
     }
   };
 
@@ -817,7 +1054,12 @@ export function Sidebar() {
       );
       notify(`Renamed ${renameCollection.collection} to ${target}.`, "success");
       setRenameCollection(null);
-      await loadNamespace(renameCollection.connectionId, renameCollection.database, true);
+      await loadNamespace(
+        renameCollection.connectionId,
+        renameCollection.database,
+        renameCollection.database,
+        true,
+      );
     } catch (error) {
       setRenameError(toIpcError(error).message);
     } finally {
@@ -830,8 +1072,16 @@ export function Sidebar() {
         (namespace) => namespace.name === dropTarget.database,
       )
     : undefined;
-  const dropRemainingObjects = dropNamespace?.loaded
-    ? dropNamespace.objects.filter((object) => object.name !== dropTarget?.name).length
+  const dropContainer =
+    dropTarget && dropNamespace
+      ? dropTarget.schema === dropTarget.database
+        ? dropNamespace
+        : dropNamespace.children.find(
+            (child) => child.name === dropTarget.schema,
+          )
+      : undefined;
+  const dropRemainingObjects = dropContainer?.loaded
+    ? dropContainer.objects.filter((object) => object.name !== dropTarget?.name).length
     : null;
   const dropIsLastCollection =
     !!dropTarget &&
@@ -844,19 +1094,416 @@ export function Sidebar() {
       if (isMatch(profile.name)) return true;
       const runtime = runtimes[profile.id];
       if (!runtime) return false;
-      return runtime.namespaces.some(
-        (namespace) =>
-          isMatch(namespace.name) || namespace.objects.some((object) => isMatch(object.name)),
-      );
+      return runtime.namespaces.some((namespace) => {
+        if (isMatch(namespace.name)) return true;
+        if (namespace.children.length > 0) {
+          return namespace.children.some(
+            (child) =>
+              isMatch(child.name) ||
+              child.objects.some((object) => isMatch(object.name)),
+          );
+        }
+        return namespace.objects.some((object) => isMatch(object.name));
+      });
     });
   }, [profiles, filter, isMatch, runtimes]);
 
-  const createDatabaseWord = createDatabase
-    ? namespaceWord(createDatabase.connectionId)
-    : "database";
   const createDatabaseMongo = createDatabase
     ? runtimes[createDatabase.connectionId]?.profile.dialect === "mongodb"
     : false;
+  const createDatabaseWord = "database";
+
+  const renderObjects = (
+    runtime: ConnectionRuntime,
+    database: string,
+    container: NamespaceEntry,
+  ) => {
+    const filteredObjects = filter.trim()
+      ? container.objects.filter((object) => isMatch(object.name))
+      : container.objects;
+    const schemaName = container.name;
+    return (
+      <div role="group" aria-label={`${schemaName} objects`}>
+        {container.error ? (
+          <ErrorState
+            compact
+            error={container.error}
+            onRetry={() =>
+              void loadNamespace(
+                runtime.profile.id,
+                database,
+                isPostgres(runtime.profile.id) ? schemaName : null,
+                true,
+              )
+            }
+          />
+        ) : null}
+        {!container.loaded && container.loading ? (
+          <div className="tree-hint">Loading objects…</div>
+        ) : null}
+        {!container.loaded && !container.loading && !container.error ? (
+          <div className="tree-hint">
+            Objects not loaded. Expand the schema to load them.
+          </div>
+        ) : null}
+        {container.loaded && container.objects.length === 0 ? (
+          <div className="tree-hint">
+            {runtime.profile.dialect === "mongodb" ? (
+              <>
+                No collections yet.{" "}
+                {!runtime.profile.readOnly ? (
+                  <button
+                    type="button"
+                    className="link-button"
+                    onClick={() => {
+                      setNewCollectionName("");
+                      setNewCollectionError(null);
+                      setCreateCollection({
+                        connectionId: runtime.profile.id,
+                        database,
+                      });
+                    }}
+                  >
+                    New collection
+                  </button>
+                ) : null}
+              </>
+            ) : (
+              "No tables or views."
+            )}
+          </div>
+        ) : null}
+        {GROUP_ORDER.map((kind) => {
+          if (kind === "collection" && runtime.profile.dialect !== "mongodb") return null;
+          if (kind === "view" && runtime.profile.dialect === "mongodb") return null;
+          const items =
+            kind === "collection"
+              ? filteredObjects.filter((object) => object.kind === "collection")
+              : filteredObjects.filter((object) => object.kind === kind);
+          if (items.length === 0) return null;
+          const groupKey = `${runtime.profile.id}:${database}:${schemaName}:${kind}`;
+          const open = groupState[groupKey] ?? true;
+          const label =
+            kind === "table"
+              ? "Tables"
+              : kind === "view"
+                ? "Views"
+                : "Collections";
+          return (
+            <div key={kind} className="tree-group">
+              <button
+                type="button"
+                className="tree-group-head"
+                aria-expanded={open}
+                onClick={() =>
+                  setGroupState((current) => ({
+                    ...current,
+                    [groupKey]: !open,
+                  }))
+                }
+              >
+                {open ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
+                <span>{label}</span>
+                <span className="tree-count">{items.length}</span>
+              </button>
+              {open ? (
+                <div role="group" aria-label={label}>
+                  {items.map((object) => {
+                    const rowKey = `obj:${runtime.profile.id}:${database}:${schemaName}:${object.kind}:${object.name}`;
+                    const Icon =
+                      object.kind === "view"
+                        ? Eye
+                        : object.kind === "collection"
+                          ? FolderOpen
+                          : Table2;
+                    const openObject = () =>
+                      object.kind === "collection"
+                        ? openMongoCollection(runtime.profile.id, database, object.name)
+                        : openTableData(
+                            runtime.profile.id,
+                            database,
+                            schemaName,
+                            object.name,
+                            object.kind === "view" ? "view" : "table",
+                          );
+                    return (
+                      <div
+                        key={object.name}
+                        className={clsx(
+                          "tree-row",
+                          "tree-obj-row",
+                          selected === rowKey && "tree-row-selected",
+                        )}
+                        role="treeitem"
+                        aria-level={4}
+                        tabIndex={0}
+                        title={object.comment ?? object.detail ?? object.name}
+                        onClick={() => setSelected(rowKey)}
+                        onDoubleClick={() => void openObject()}
+                        onContextMenu={(event) =>
+                          openMenu(
+                            event,
+                            objectItems(runtime, database, schemaName, object),
+                          )
+                        }
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter") {
+                            event.preventDefault();
+                            void openObject();
+                          }
+                          openMenuFromKey(
+                            event,
+                            objectItems(runtime, database, schemaName, object),
+                          );
+                        }}
+                      >
+                        <span className="tree-twist" aria-hidden="true" />
+                        <Icon
+                          size={12}
+                          className={
+                            object.kind === "view" ? "tree-icon-view" : "tree-icon-obj"
+                          }
+                        />
+                        <span className="tree-name">{object.name}</span>
+                        {object.detail ? (
+                          <span className="tree-detail">{object.detail}</span>
+                        ) : null}
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : null}
+            </div>
+          );
+        })}
+      </div>
+    );
+  };
+
+  const renderDatabase = (
+    runtime: ConnectionRuntime,
+    database: NamespaceEntry,
+  ) => {
+    const postgres = isPostgres(runtime.profile.id);
+    const query = filter.trim();
+    const schemaMatches = (schema: NamespaceEntry) =>
+      isMatch(schema.name) ||
+      schema.objects.some((object) => isMatch(object.name));
+    const anyChildMatch = postgres
+      ? database.children.some(schemaMatches)
+      : database.objects.some((object) => isMatch(object.name));
+    const databaseMatch = isMatch(database.name);
+    const show = query ? databaseMatch || anyChildMatch : true;
+    if (!show) return null;
+    const open = query ? databaseMatch || anyChildMatch : database.expanded;
+    const rowKey = `ns:${runtime.profile.id}:${database.name}`;
+    return (
+      <div key={database.name} className="tree-ns">
+        <div
+          className={clsx(
+            "tree-row",
+            "tree-ns-row",
+            selected === rowKey && "tree-row-selected",
+          )}
+          role="treeitem"
+          aria-expanded={open}
+          aria-level={2}
+          title={`database: ${database.name}`}
+          tabIndex={0}
+          onClick={() => setSelected(rowKey)}
+          onDoubleClick={() =>
+            setDatabaseExpanded(runtime.profile.id, database.name, !database.expanded)
+          }
+          onContextMenu={(event) =>
+            openMenu(event, databaseItems(runtime, database.name))
+          }
+          onKeyDown={(event) => {
+            if (event.key === "Enter") {
+              event.preventDefault();
+              setDatabaseExpanded(runtime.profile.id, database.name, !database.expanded);
+            }
+            openMenuFromKey(event, databaseItems(runtime, database.name));
+          }}
+        >
+          <button
+            type="button"
+            className="tree-twist"
+            aria-label={
+              database.expanded ? `Collapse ${database.name}` : `Expand ${database.name}`
+            }
+            tabIndex={-1}
+            onClick={(event) => {
+              event.stopPropagation();
+              setDatabaseExpanded(runtime.profile.id, database.name, !database.expanded);
+            }}
+          >
+            {open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+          </button>
+          {open ? (
+            <FolderOpen size={13} className="tree-icon-ns" />
+          ) : (
+            <Folder size={13} className="tree-icon-ns" />
+          )}
+          <span className="tree-name">{database.name}</span>
+          {database.loaded ? (
+            <span className="tree-count">
+              {postgres ? database.children.length : database.objects.length}
+            </span>
+          ) : null}
+          {database.loading ? <Spinner size={11} /> : null}
+        </div>
+
+        {open ? (
+          <div role="group" aria-label={`${database.name} contents`}>
+            {database.error ? (
+              <ErrorState
+                compact
+                error={database.error}
+                onRetry={() =>
+                  void loadNamespace(runtime.profile.id, database.name, null, true)
+                }
+              />
+            ) : null}
+            {postgres ? (
+              <>
+                <div className="tree-section-head tree-section-head-nested">
+                  <span className="tree-section-label">SCHEMAS</span>
+                  <button
+                    type="button"
+                    className="icon-button icon-button-xs"
+                    aria-label="New schema"
+                    title={
+                      runtime.profile.readOnly
+                        ? "Read-only connection"
+                        : "New schema"
+                    }
+                    disabled={runtime.profile.readOnly}
+                    onClick={() => {
+                      setNewSchemaName("");
+                      setCreateSchemaError(null);
+                      setCreateSchema({
+                        connectionId: runtime.profile.id,
+                        database: database.name,
+                      });
+                    }}
+                  >
+                    <Plus size={12} />
+                  </button>
+                </div>
+                {!database.loaded && database.loading ? (
+                  <div className="tree-hint">Loading schemas…</div>
+                ) : null}
+                {database.loaded && database.children.length === 0 ? (
+                  <div className="tree-hint">
+                    No schemas visible to this account.
+                  </div>
+                ) : null}
+                {database.children.map((schema) => {
+                  const schemaMatch = isMatch(schema.name);
+                  const objectMatch = schema.objects.some((object) =>
+                    isMatch(object.name),
+                  );
+                  const showSchema = query
+                    ? schemaMatch || objectMatch
+                    : true;
+                  if (!showSchema) return null;
+                  const schemaOpen = query
+                    ? schemaMatch || objectMatch
+                    : schema.expanded;
+                  const schemaKey = `ns:${runtime.profile.id}:${database.name}:${schema.name}`;
+                  return (
+                    <div key={schema.name} className="tree-ns tree-ns-nested">
+                      <div
+                        className={clsx(
+                          "tree-row",
+                          "tree-ns-row",
+                          selected === schemaKey && "tree-row-selected",
+                        )}
+                        role="treeitem"
+                        aria-expanded={schemaOpen}
+                        aria-level={3}
+                        title={`schema: ${database.name}.${schema.name}`}
+                        tabIndex={0}
+                        onClick={() => setSelected(schemaKey)}
+                        onDoubleClick={() =>
+                          setSchemaExpanded(
+                            runtime.profile.id,
+                            database.name,
+                            schema.name,
+                            !schema.expanded,
+                          )
+                        }
+                        onContextMenu={(event) =>
+                          openMenu(
+                            event,
+                            schemaItems(runtime, database.name, schema.name),
+                          )
+                        }
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter") {
+                            event.preventDefault();
+                            setSchemaExpanded(
+                              runtime.profile.id,
+                              database.name,
+                              schema.name,
+                              !schema.expanded,
+                            );
+                          }
+                          openMenuFromKey(
+                            event,
+                            schemaItems(runtime, database.name, schema.name),
+                          );
+                        }}
+                      >
+                        <button
+                          type="button"
+                          className="tree-twist"
+                          aria-label={
+                            schema.expanded
+                              ? `Collapse ${schema.name}`
+                              : `Expand ${schema.name}`
+                          }
+                          tabIndex={-1}
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            setSchemaExpanded(
+                              runtime.profile.id,
+                              database.name,
+                              schema.name,
+                              !schema.expanded,
+                            );
+                          }}
+                        >
+                          {schemaOpen ? (
+                            <ChevronDown size={12} />
+                          ) : (
+                            <ChevronRight size={12} />
+                          )}
+                        </button>
+                        {schemaOpen ? (
+                          <FolderOpen size={13} className="tree-icon-ns" />
+                        ) : (
+                          <Folder size={13} className="tree-icon-ns" />
+                        )}
+                        <span className="tree-name">{schema.name}</span>
+                        {schema.loaded ? (
+                          <span className="tree-count">{schema.objects.length}</span>
+                        ) : null}
+                        {schema.loading ? <Spinner size={11} /> : null}
+                      </div>
+                      {schemaOpen ? renderObjects(runtime, database.name, schema) : null}
+                    </div>
+                  );
+                })}
+              </>
+            ) : (
+              renderObjects(runtime, database.name, database)
+            )}
+          </div>
+        ) : null}
+      </div>
+    );
+  };
 
   return (
     <>
@@ -1064,17 +1711,15 @@ export function Sidebar() {
                     }s`}
                   >
                     <div className="tree-section-head">
-                      <span className="tree-section-label">
-                        {runtime.info?.namespaceLabel === "schema" ? "SCHEMAS" : "DATABASES"}
-                      </span>
+                      <span className="tree-section-label">DATABASES</span>
                       <button
                         type="button"
                         className="icon-button icon-button-xs"
-                        aria-label={`New ${namespaceWord(runtime.profile.id)}`}
+                        aria-label="New database"
                         title={
                           runtime.profile.readOnly
                             ? "Read-only connection"
-                            : `New ${namespaceWord(runtime.profile.id)}`
+                            : "New database"
                         }
                         disabled={runtime.profile.readOnly}
                         onClick={() => openNewDatabase(runtime.profile.id)}
@@ -1085,271 +1730,11 @@ export function Sidebar() {
                     {runtime.namespaces.length === 0 ? (
                       <div className="tree-hint">
                         {runtime.info
-                          ? `No ${runtime.info.namespaceLabel}s visible to this account.`
+                          ? "No databases visible to this account."
                           : "Connected, loading namespaces…"}
                       </div>
                     ) : null}
-                    {runtime.namespaces.map((namespace) => {
-                      const namespaceMatch = isMatch(namespace.name);
-                      const filteredObjects = filter.trim()
-                        ? namespace.objects.filter((object) => isMatch(object.name))
-                        : namespace.objects;
-                      const hasObjectMatch = namespace.objects.some((object) =>
-                        isMatch(object.name),
-                      );
-                      const showNamespace =
-                        filter.trim().length > 0 ? namespaceMatch || hasObjectMatch : true;
-                      if (!showNamespace) return null;
-                      const nsOpen = filter.trim()
-                        ? namespaceMatch || hasObjectMatch
-                        : namespace.expanded;
-                      return (
-                        <div key={namespace.name} className="tree-ns">
-                          <div
-                            className={clsx(
-                              "tree-row",
-                              "tree-ns-row",
-                              selected === `ns:${profile.id}:${namespace.name}` &&
-                                "tree-row-selected",
-                            )}
-                            role="treeitem"
-                            aria-expanded={nsOpen}
-                            aria-level={2}
-                            title={`${runtime.info?.namespaceLabel ?? "database"}: ${namespace.name}`}
-                            tabIndex={0}
-                            onClick={() => setSelected(`ns:${profile.id}:${namespace.name}`)}
-                            onDoubleClick={() =>
-                              setNamespaceExpanded(profile.id, namespace.name, !namespace.expanded)
-                            }
-                            onContextMenu={(event) =>
-                              openMenu(event, namespaceItems(runtime, namespace.name))
-                            }
-                            onKeyDown={(event) => {
-                              if (event.key === "Enter") {
-                                event.preventDefault();
-                                setNamespaceExpanded(
-                                  profile.id,
-                                  namespace.name,
-                                  !namespace.expanded,
-                                );
-                              }
-                              openMenuFromKey(event, namespaceItems(runtime, namespace.name));
-                            }}
-                          >
-                            <button
-                              type="button"
-                              className="tree-twist"
-                              aria-label={
-                                namespace.expanded
-                                  ? `Collapse ${namespace.name}`
-                                  : `Expand ${namespace.name}`
-                              }
-                              tabIndex={-1}
-                              onClick={(event) => {
-                                event.stopPropagation();
-                                setNamespaceExpanded(
-                                  profile.id,
-                                  namespace.name,
-                                  !namespace.expanded,
-                                );
-                              }}
-                            >
-                              {nsOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-                            </button>
-                            {nsOpen ? (
-                              <FolderOpen size={13} className="tree-icon-ns" />
-                            ) : (
-                              <Folder size={13} className="tree-icon-ns" />
-                            )}
-                            <span className="tree-name">{namespace.name}</span>
-                            {namespace.loaded ? (
-                              <span className="tree-count">{namespace.objects.length}</span>
-                            ) : null}
-                            {namespace.loading ? <Spinner size={11} /> : null}
-                          </div>
-
-                          {nsOpen ? (
-                            <div role="group" aria-label={`${namespace.name} objects`}>
-                              {namespace.error ? (
-                                <ErrorState
-                                  compact
-                                  error={namespace.error}
-                                  onRetry={() =>
-                                    void loadNamespace(profile.id, namespace.name, true)
-                                  }
-                                />
-                              ) : null}
-                              {!namespace.loaded && namespace.loading ? (
-                                <div className="tree-hint">Loading objects…</div>
-                              ) : null}
-                              {!namespace.loaded &&
-                              !namespace.loading &&
-                              !namespace.error ? (
-                                <div className="tree-hint">
-                                  Objects not loaded. Expand the namespace to load them.
-                                </div>
-                              ) : null}
-                              {namespace.loaded && namespace.objects.length === 0 ? (
-                                <div className="tree-hint">
-                                  {meta.mongo ? (
-                                    <>
-                                      No collections yet.{" "}
-                                      {!profile.readOnly ? (
-                                        <button
-                                          type="button"
-                                          className="link-button"
-                                          onClick={() => {
-                                            setNewCollectionName("");
-                                            setNewCollectionError(null);
-                                            setCreateCollection({
-                                              connectionId: profile.id,
-                                              database: namespace.name,
-                                            });
-                                          }}
-                                        >
-                                          New collection
-                                        </button>
-                                      ) : null}
-                                    </>
-                                  ) : (
-                                    "No tables or views."
-                                  )}
-                                </div>
-                              ) : null}
-                              {GROUP_ORDER.map((kind) => {
-                                if (kind === "collection" && !meta.mongo) return null;
-                                if (kind === "view" && meta.mongo) return null;
-                                const items =
-                                  kind === "collection"
-                                    ? filteredObjects.filter(
-                                        (object) => object.kind === "collection",
-                                      )
-                                    : filteredObjects.filter((object) => object.kind === kind);
-                                if (items.length === 0) return null;
-                                const groupKey = `${profile.id}:${namespace.name}:${kind}`;
-                                const open = groupState[groupKey] ?? true;
-                                const label =
-                                  kind === "table"
-                                    ? meta.groups.table
-                                    : kind === "view"
-                                      ? (meta.groups.view ?? "Views")
-                                      : "Collections";
-                                return (
-                                  <div key={kind} className="tree-group">
-                                    <button
-                                      type="button"
-                                      className="tree-group-head"
-                                      aria-expanded={open}
-                                      onClick={() =>
-                                        setGroupState((current) => ({
-                                          ...current,
-                                          [groupKey]: !open,
-                                        }))
-                                      }
-                                    >
-                                      {open ? (
-                                        <ChevronDown size={11} />
-                                      ) : (
-                                        <ChevronRight size={11} />
-                                      )}
-                                      <span>{label}</span>
-                                      <span className="tree-count">{items.length}</span>
-                                    </button>
-                                    {open ? (
-                                      <div role="group" aria-label={label}>
-                                        {items.map((object) => {
-                                          const rowKey = `obj:${profile.id}:${namespace.name}:${object.kind}:${object.name}`;
-                                          const Icon =
-                                            object.kind === "view"
-                                              ? Eye
-                                              : object.kind === "collection"
-                                                ? FolderOpen
-                                                : Table2;
-                                          return (
-                                            <div
-                                              key={object.name}
-                                              className={clsx(
-                                                "tree-row",
-                                                "tree-obj-row",
-                                                selected === rowKey && "tree-row-selected",
-                                              )}
-                                              role="treeitem"
-                                              aria-level={3}
-                                              tabIndex={0}
-                                              title={object.comment ?? object.detail ?? object.name}
-                                              onClick={() => setSelected(rowKey)}
-                                              onDoubleClick={() =>
-                                                void (object.kind === "collection"
-                                                  ? openMongoCollection(
-                                                      profile.id,
-                                                      namespace.name,
-                                                      object.name,
-                                                    )
-                                                  : openTableData(
-                                                      profile.id,
-                                                      namespace.name,
-                                                      object.name,
-                                                      object.kind === "view" ? "view" : "table",
-                                                    ))
-                                              }
-                                              onContextMenu={(event) =>
-                                                openMenu(
-                                                  event,
-                                                  objectItems(runtime, namespace.name, object),
-                                                )
-                                              }
-                                              onKeyDown={(event) => {
-                                                if (event.key === "Enter") {
-                                                  event.preventDefault();
-                                                  void (object.kind === "collection"
-                                                    ? openMongoCollection(
-                                                        profile.id,
-                                                        namespace.name,
-                                                        object.name,
-                                                      )
-                                                    : openTableData(
-                                                        profile.id,
-                                                        namespace.name,
-                                                        object.name,
-                                                        object.kind === "view"
-                                                          ? "view"
-                                                          : "table",
-                                                      ));
-                                                }
-                                                openMenuFromKey(
-                                                  event,
-                                                  objectItems(runtime, namespace.name, object),
-                                                );
-                                              }}
-                                            >
-                                              <span className="tree-twist" aria-hidden="true" />
-                                              <Icon
-                                                size={12}
-                                                className={
-                                                  object.kind === "view"
-                                                    ? "tree-icon-view"
-                                                    : "tree-icon-obj"
-                                                }
-                                              />
-                                              <span className="tree-name">{object.name}</span>
-                                              {object.detail ? (
-                                                <span className="tree-detail">
-                                                  {object.detail}
-                                                </span>
-                                              ) : null}
-                                            </div>
-                                          );
-                                        })}
-                                      </div>
-                                    ) : null}
-                                  </div>
-                                );
-                              })}
-                            </div>
-                          ) : null}
-                        </div>
-                      );
-                    })}
+                    {runtime.namespaces.map((namespace) => renderDatabase(runtime, namespace))}
                   </div>
                 ) : null}
               </div>
@@ -1471,9 +1856,9 @@ export function Sidebar() {
 
       {dropDatabase ? (
         <ConfirmDialog
-          title={`Drop ${namespaceWord(dropDatabase.connectionId)} “${dropDatabase.database}”?`}
+          title={`Drop database “${dropDatabase.database}”?`}
           tone="danger"
-          confirmLabel={`Drop ${namespaceWord(dropDatabase.connectionId)} permanently`}
+          confirmLabel="Drop database permanently"
           busy={droppingDatabase}
           message={
             runtimes[dropDatabase.connectionId]?.profile.dialect === "mongodb" ? (
@@ -1505,6 +1890,7 @@ export function Sidebar() {
         <ImportDialog
           connectionId={transfer.connectionId}
           database={transfer.database}
+          schema={transfer.schema}
           table={transfer.table}
           onClose={() => setTransfer(null)}
         />
@@ -1514,6 +1900,7 @@ export function Sidebar() {
         <TransferDialog
           connectionId={transferTable.connectionId}
           database={transferTable.database}
+          schema={transferTable.schema}
           table={transferTable.table}
           onClose={() => setTransferTable(null)}
         />
@@ -1523,6 +1910,7 @@ export function Sidebar() {
         <ExportDialog
           connectionId={transfer.connectionId}
           database={transfer.database}
+          schema={transfer.schema}
           table={transfer.table}
           onClose={() => setTransfer(null)}
         />
@@ -1532,6 +1920,7 @@ export function Sidebar() {
         <CompareDialog
           connectionId={compare.connectionId}
           database={compare.database}
+          schema={compare.schema}
           table={compare.table}
           onClose={() => setCompare(null)}
         />
@@ -1541,6 +1930,7 @@ export function Sidebar() {
         <SchemaCompareDialog
           connectionId={schemaCompare.connectionId}
           database={schemaCompare.database}
+          schema={schemaCompare.schema}
           onClose={() => setSchemaCompare(null)}
         />
       ) : null}
@@ -1549,6 +1939,7 @@ export function Sidebar() {
         <JobsDialog
           connectionId={jobs.connectionId}
           database={jobs.database}
+          schema={jobs.schema}
           onClose={() => setJobs(null)}
         />
       ) : null}
@@ -1557,13 +1948,14 @@ export function Sidebar() {
         <UsersDialog
           connectionId={users.connectionId}
           database={users.database}
+          schema={users.schema}
           onClose={() => setUsers(null)}
         />
       ) : null}
 
       {restore ? (
         <ConfirmDialog
-          title={`Restore into ${restore.database}?`}
+          title={`Restore into ${restore.schema === restore.database ? restore.database : `${restore.database}.${restore.schema}`}?`}
           tone="danger"
           confirmLabel={restoring ? "Restoring…" : "Restore"}
           busy={restoring}
@@ -1639,7 +2031,7 @@ export function Sidebar() {
             createDatabaseMongo
               ? "MongoDB"
               : runtimes[createDatabase.connectionId]?.profile.dialect === "postgres"
-                ? "PostgreSQL schema"
+                ? "PostgreSQL database"
                 : "MySQL / MariaDB database"
           }
           width={440}
@@ -1710,9 +2102,7 @@ export function Sidebar() {
             </label>
           ) : (
             <span className="field-hint">
-              {createDatabaseWord === "schema"
-                ? "The schema is created empty; add tables from the tree."
-                : "The database is created empty; add tables from the tree."}
+              The database is created empty. Expand it to add schemas and tables.
             </span>
           )}
           {createDatabaseError ? (
@@ -1721,6 +2111,86 @@ export function Sidebar() {
             </div>
           ) : null}
         </Dialog>
+      ) : null}
+      {createSchema ? (
+        <Dialog
+          title="New schema"
+          subtitle={`${createSchema.database} · PostgreSQL`}
+          width={440}
+          busy={creatingSchema}
+          onClose={() => setCreateSchema(null)}
+          footer={
+            <>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => setCreateSchema(null)}
+                disabled={creatingSchema}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => void runCreateSchema()}
+                disabled={creatingSchema || !newSchemaName.trim()}
+              >
+                {creatingSchema ? "Creating…" : "Create schema"}
+              </button>
+            </>
+          }
+        >
+          <label className="field">
+            <span className="field-label">Schema name</span>
+            <input
+              className="input mono"
+              value={newSchemaName}
+              onChange={(event) => {
+                setNewSchemaName(event.target.value);
+                setCreateSchemaError(null);
+              }}
+              data-autofocus
+              spellCheck={false}
+              placeholder="app"
+              onKeyDown={(event) => {
+                if (event.key === "Enter" && !creatingSchema) void runCreateSchema();
+              }}
+            />
+            <span className="field-hint">
+              The schema is created empty; add tables from the tree.
+            </span>
+          </label>
+          {createSchemaError ? (
+            <div className="field-error" role="alert">
+              {createSchemaError}
+            </div>
+          ) : null}
+        </Dialog>
+      ) : null}
+      {dropSchema ? (
+        <ConfirmDialog
+          title={`Drop schema “${dropSchema.schema}”?`}
+          tone="danger"
+          confirmLabel="Drop schema permanently"
+          busy={droppingDatabase}
+          message={
+            <>
+              Every table, view, row and function in{" "}
+              <strong>
+                {dropSchema.database}.{dropSchema.schema}
+              </strong>{" "}
+              is deleted. Tabs open on it will fail. There is no undo.
+            </>
+          }
+          requireText={dropSchema.schema}
+          requireHint={
+            <>
+              Type <strong>{dropSchema.schema}</strong> to confirm
+            </>
+          }
+          onConfirm={() => void runDropSchema()}
+          onClose={() => setDropSchema(null)}
+        />
       ) : null}
       {renameCollection ? (
         <Dialog
