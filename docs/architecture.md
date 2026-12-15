@@ -34,6 +34,11 @@ cannot open a database connection, read a password, or call a shell directly.
 
 - Profiles live in `connections.json` under the app data directory, mode 0600.
   No password is ever written there.
+- Saved queries live in `queries.json` beside it: either per connection or shared
+  (`connectionId: null`). Names are required and unique within their scope,
+  case-insensitively. The sidebar's Queries and Shared queries groups read this
+  store; the old Snippets panel was replaced, and its localStorage snippets are
+  migrated once into shared queries. History stays in localStorage.
 - Passwords go to the OS keychain (`keyring` crate, service `com.keiz.query`,
   account = profile id). MariaDB and PostgreSQL use their own entries.
 - A saved secret is read with a 10-second allowance for the macOS Keychain access
@@ -134,8 +139,20 @@ real binds with per-column typing later without changing the contract.
   statements; a failure reports the statement index and text.
 - MySQL column changes use `MODIFY`/`CHANGE` with the full definition; PG uses
   `RENAME COLUMN`, `ALTER COLUMN TYPE`, `SET/DROP NOT NULL`,
-  `SET/DROP DEFAULT`, `COMMENT ON`. Primary-key and foreign-key edits are
-  warnings, not silent no-ops.
+  `SET/DROP DEFAULT`, `COMMENT ON`. A primary-key change is still a warning.
+- Foreign keys are part of the design. A changed or removed key, and an unchanged
+  key whose local columns are renamed, type-changed or removed, is dropped before
+  column changes and re-added after them. New tables include their keys inline.
+  Referenced tables and columns are checked with `get_table_schema` (or the design
+  itself for a self-reference to a new table), and `SET NULL` requires nullable
+  local columns. MySQL and MariaDB cannot reference another database.
+- Rename is a separate pure SQL build plus apply: tables on MySQL/MariaDB
+  (`RENAME TABLE`) and PostgreSQL (`ALTER TABLE … RENAME TO`), and databases on
+  PostgreSQL only (`ALTER DATABASE … RENAME TO`, run on another maintenance
+  database after closing the target pool). MySQL/MariaDB database rename and view
+  rename are refused. A profile database is updated to the new name; a URI that
+  names the old database is only warned about. Open tab metadata is updated and
+  query SQL is never rewritten.
 
 ## 7. MongoDB
 
@@ -175,9 +192,9 @@ the libpq wording in its enum documentation. Through an SSH tunnel the peer is
 ## 10. Known limits (deliberate)
 
 - No SSH agent forwarding, proxy support or TLS for MongoDB profiles.
-- No form view for tables, pivot or chart; **Edit row** opens a form for a
-  table-data row (staged changes) or a single-table, join-free query result with a
-  primary key.
+- No separate form view, pivot or chart; **Edit row** opens a form for a
+  table-data row (staged, then Apply) or a single-table, join-free query result
+  with a primary key.
 - A `mongodb+srv://` profile cannot use an SSH tunnel; use `mongodb://host:port`.
 - No ER canvas, data sync, scheduler, user management, Excel/XML.
 - PostgreSQL arrays/composites and MySQL spatial values render as text/marked
@@ -188,6 +205,12 @@ the libpq wording in its enum documentation. Through an SSH tunnel the peer is
   rows across a script.
 - Encrypted client keys need conversion; no passphrase is stored.
 - Import creates text columns only when asked to infer a table.
+- Rename covers tables (all SQL engines) and PostgreSQL databases; views, schemas
+  and MySQL/MariaDB databases are not renamed, and query SQL/URIs are not
+  rewritten.
+- Query results are buffered in memory, capped at 5000 rows per set and 20 000
+  rows across a script.
+- Backup, schema compare and data transfer still do not recreate foreign keys.
 - The terminal is local, not a remote shell.
 
 ## 11. Next phases
@@ -195,7 +218,7 @@ the libpq wording in its enum documentation. Through an SSH tunnel the peer is
 1. Streaming results and cancellation tokens for long queries.
 2. Per-column typed binds for writes; drop literal rendering.
 3. Server monitor (process list, kill session, variables and status).
-4. Foreign-key editing in the designer.
-5. ER canvas and forward engineering (reuses `build_ddl`).
-6. Query plan visualiser per dialect.
-7. Row-level diff/apply transactions (currently statement-per-change).
+4. ER canvas and forward engineering (reuses `build_ddl`).
+5. Query plan visualiser per dialect.
+6. Row-level diff/apply transactions (currently statement-per-change).
+7. Saved-query folders/tags and Save As.

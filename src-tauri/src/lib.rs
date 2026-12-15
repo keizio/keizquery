@@ -11,9 +11,11 @@ mod error;
 mod mongo;
 mod profiles;
 mod query;
+mod rename;
 mod qtarget;
 mod scheduler;
 mod schema;
+mod saved;
 #[cfg(test)]
 mod smoke;
 mod ssh;
@@ -89,7 +91,70 @@ fn save_connection(
 async fn delete_connection(state: State<'_, AppState>, id: String) -> AppResult<()> {
     ssh::close_tunnel(&state, &id).await;
     db::drop_pool(&state, &id).await;
+    state.queries.remove_connection(&id)?;
     state.profiles.remove(&id)
+}
+
+#[tauri::command]
+fn preview_rename_object(
+    state: State<'_, AppState>,
+    id: String,
+    database: String,
+    schema: String,
+    object_kind: String,
+    name: String,
+    new_name: String,
+) -> AppResult<DdlPreview> {
+    let profile = db::profile(&state, &id)?;
+    rename::build_rename(
+        &profile,
+        &database,
+        &schema,
+        &object_kind,
+        &name,
+        &new_name,
+    )
+}
+
+#[tauri::command]
+async fn apply_rename_object(
+    state: State<'_, AppState>,
+    id: String,
+    database: String,
+    schema: String,
+    object_kind: String,
+    name: String,
+    new_name: String,
+) -> AppResult<DdlPreview> {
+    rename::apply_rename(
+        &state,
+        &id,
+        &database,
+        &schema,
+        &object_kind,
+        &name,
+        &new_name,
+    )
+    .await
+}
+
+#[tauri::command]
+fn list_saved_queries(state: State<'_, AppState>) -> Vec<SavedQuery> {
+    state.queries.list()
+}
+
+#[tauri::command]
+fn save_saved_query(
+    state: State<'_, AppState>,
+    query: SavedQueryInput,
+) -> AppResult<SavedQuery> {
+    let profiles = state.profiles.list();
+    state.queries.save(query, &profiles)
+}
+
+#[tauri::command]
+fn delete_saved_query(state: State<'_, AppState>, id: String) -> AppResult<()> {
+    state.queries.delete(&id)
 }
 
 #[tauri::command]
@@ -343,6 +408,11 @@ pub fn run() {
             list_connections,
             save_connection,
             delete_connection,
+            list_saved_queries,
+            save_saved_query,
+            delete_saved_query,
+            preview_rename_object,
+            apply_rename_object,
             test_connection,
             probe_ssh_host_key,
             connect_connection,

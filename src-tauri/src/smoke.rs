@@ -117,6 +117,7 @@ fn design(name: &str) -> TableDesign {
             },
         ],
         indexes: vec![],
+        foreign_keys: vec![],
         comment: None,
         engine: Some("InnoDB".into()),
         charset: Some("utf8mb4".into()),
@@ -248,6 +249,138 @@ async fn crud_roundtrip(state: &AppState, id: &str, database: &str, namespace: &
         .expect("drop");
 }
 
+fn live_design(schema: &TableSchema, table: &str) -> TableDesign {
+    TableDesign {
+        name: table.to_string(),
+        original_name: Some(table.to_string()),
+        columns: schema
+            .columns
+            .iter()
+            .map(|column| ColumnDesign {
+                name: column.name.clone(),
+                original_name: Some(column.name.clone()),
+                type_name: column.type_name.clone(),
+                nullable: column.nullable,
+                default_value: column.default_value.clone(),
+                primary_key: column.primary_key,
+                auto_increment: column.auto_increment,
+                unique: false,
+                comment: column.comment.clone(),
+            })
+            .collect(),
+        indexes: schema
+            .indexes
+            .iter()
+            .filter(|index| !index.primary)
+            .map(|index| IndexDesign {
+                name: index.name.clone(),
+                columns: index.columns.clone(),
+                unique: index.unique,
+            })
+            .collect(),
+        foreign_keys: vec![],
+        comment: schema.comment.clone(),
+        engine: None,
+        charset: None,
+    }
+}
+
+async fn fk_roundtrip(state: &AppState, id: &str, database: &str, schema: &str) {
+    let parent = "keiz_fk_parent";
+    let child = "keiz_fk_child";
+    let _ = schema::drop_table(state, id, database, schema, child).await;
+    let _ = schema::drop_table(state, id, database, schema, parent).await;
+
+    ddl::apply_design(state, id, database, schema, &design(parent))
+        .await
+        .expect("parent table");
+    let mut child_design = design(child);
+    child_design.columns.push(ColumnDesign {
+        name: "parent_id".into(),
+        original_name: None,
+        type_name: "int".into(),
+        nullable: true,
+        default_value: None,
+        primary_key: false,
+        auto_increment: false,
+        unique: false,
+        comment: None,
+    });
+    child_design.foreign_keys.push(ForeignKeyDesign {
+        name: "fk_child_parent".into(),
+        original_name: None,
+        columns: vec!["parent_id".into()],
+        ref_schema: Some(schema.to_string()),
+        ref_table: parent.into(),
+        ref_columns: vec!["id".into()],
+        on_delete: Some("SET NULL".into()),
+        on_update: Some("NO ACTION".into()),
+    });
+    ddl::apply_design(state, id, database, schema, &child_design)
+        .await
+        .expect("child with foreign key");
+
+    let loaded = schema::get_table_schema(state, id, database, schema, child)
+        .await
+        .expect("child schema");
+    let fk = loaded
+        .foreign_keys
+        .iter()
+        .find(|fk| fk.name == "fk_child_parent")
+        .expect("foreign key loaded");
+    assert_eq!(fk.ref_table, parent);
+    assert_eq!(fk.ref_schema, schema);
+    assert_eq!(fk.ref_columns, vec!["id".to_string()]);
+
+    let mut without_fk = live_design(&loaded, child);
+    without_fk.foreign_keys.clear();
+    ddl::apply_design(state, id, database, schema, &without_fk)
+        .await
+        .expect("drop foreign key");
+    let after = schema::get_table_schema(state, id, database, schema, child)
+        .await
+        .expect("schema after drop");
+    assert!(after.foreign_keys.is_empty());
+
+    schema::drop_table(state, id, database, schema, child)
+        .await
+        .expect("drop child");
+    schema::drop_table(state, id, database, schema, parent)
+        .await
+        .expect("drop parent");
+}
+
+async fn rename_roundtrip(state: &AppState, id: &str, database: &str, schema: &str) {
+    let old = "keiz_ren_a";
+    let new = "keiz_ren_b";
+    let _ = schema::drop_table(state, id, database, schema, old).await;
+    let _ = schema::drop_table(state, id, database, schema, new).await;
+    ddl::apply_design(state, id, database, schema, &design(old))
+        .await
+        .expect("rename fixture");
+    let preview = crate::rename::apply_rename(
+        state, id, database, schema, "table", old, new,
+    )
+    .await
+    .expect("rename table");
+    assert_eq!(preview.statements.len(), 1);
+    assert!(schema::get_table_schema(state, id, database, schema, old)
+        .await
+        .is_err());
+    assert!(schema::get_table_schema(state, id, database, schema, new)
+        .await
+        .is_ok());
+    crate::rename::apply_rename(state, id, database, schema, "table", new, old)
+        .await
+        .expect("rename back");
+    assert!(schema::get_table_schema(state, id, database, schema, old)
+        .await
+        .is_ok());
+    schema::drop_table(state, id, database, schema, old)
+        .await
+        .expect("drop rename fixture");
+}
+
 #[tokio::test]
 #[ignore]
 async fn smoke_mysql() {
@@ -265,6 +398,8 @@ async fn smoke_mysql() {
     assert_eq!(one.columns.len(), 2);
 
     crud_roundtrip(&state, id, "keizdb", "keizdb", "keiz_smoke").await;
+    fk_roundtrip(&state, id, "keizdb", "keizdb").await;
+    rename_roundtrip(&state, id, "keizdb", "keizdb").await;
 
     query::execute(
         &state,
@@ -304,6 +439,8 @@ async fn smoke_mariadb() {
         .expect("select");
     assert_eq!(one.row_count, 1);
     crud_roundtrip(&state, id, "keizdb", "keizdb", "keiz_smoke_maria").await;
+    fk_roundtrip(&state, id, "keizdb", "keizdb").await;
+    rename_roundtrip(&state, id, "keizdb", "keizdb").await;
     let _ = std::fs::remove_dir_all(&state.data_dir);
 }
 
@@ -321,6 +458,8 @@ async fn smoke_postgres() {
         .expect("select");
     assert_eq!(one.row_count, 1);
     crud_roundtrip(&state, id, "keizdb", "public", "keiz_smoke_pg").await;
+    fk_roundtrip(&state, id, "keizdb", "public").await;
+    rename_roundtrip(&state, id, "keizdb", "public").await;
     let _ = std::fs::remove_dir_all(&state.data_dir);
 }
 
@@ -1184,5 +1323,87 @@ async fn smoke_tls_postgres_ca() {
     }
     let err = db::build_pool(&wrong_ca, Some("rootpw")).await.err().expect("tls should fail");
     assert_eq!(err.code, "db");
+    let _ = std::fs::remove_dir_all(&state.data_dir);
+}
+
+#[tokio::test]
+#[ignore]
+async fn smoke_rename_postgres_database() {
+    let state = state_with(
+        "smoke-rename-db",
+        Dialect::Postgres,
+        15432,
+        "keizdb",
+        "postgres",
+        Some("rootpw"),
+    )
+    .await;
+    let id = "smoke-rename-db";
+    let mut maintenance = state.profiles.get(id).expect("profile");
+    maintenance.database = Some("postgres".to_string());
+    let maintenance_pool = db::build_pool(&maintenance, Some("rootpw"))
+        .await
+        .expect("maintenance pool");
+    state.pools.lock().unwrap().insert(
+        db::PoolKey {
+            connection_id: id.to_string(),
+            database: "postgres".to_string(),
+        },
+        db::PoolEntry {
+            kind: maintenance_pool,
+            last_used: Instant::now(),
+        },
+    );
+    let old = "keiz_ren_db_a";
+    let new = "keiz_ren_db_b";
+    for name in [old, new] {
+        query::execute(
+            &state,
+            id,
+            "postgres",
+            "public",
+            &format!("DROP DATABASE IF EXISTS \"{name}\""),
+            None,
+        )
+        .await
+        .expect("cleanup database");
+    }
+    query::execute(
+        &state,
+        id,
+        "postgres",
+        "public",
+        &format!("CREATE DATABASE \"{old}\""),
+        None,
+    )
+    .await
+    .expect("create old database");
+
+    let preview = crate::rename::apply_rename(
+        &state,
+        id,
+        "postgres",
+        "public",
+        "database",
+        old,
+        new,
+    )
+    .await
+    .expect("rename database");
+    assert_eq!(preview.statements.len(), 1);
+    let info = db::connection_info(&state, id).await.expect("info");
+    assert!(info.databases.iter().any(|database| database == new));
+    assert!(info.databases.iter().all(|database| database != old));
+
+    query::execute(
+        &state,
+        id,
+        "postgres",
+        "public",
+        &format!("DROP DATABASE \"{new}\""),
+        None,
+    )
+    .await
+    .expect("drop new database");
     let _ = std::fs::remove_dir_all(&state.data_dir);
 }

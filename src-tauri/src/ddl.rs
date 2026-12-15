@@ -98,6 +98,221 @@ fn index_name(design: &TableDesign, idx: &IndexDesign) -> String {
     )
 }
 
+const FK_ACTIONS: [&str; 5] = [
+    "NO ACTION",
+    "RESTRICT",
+    "CASCADE",
+    "SET NULL",
+    "SET DEFAULT",
+];
+
+fn normalize_action(raw: Option<&str>) -> String {
+    let value = raw.unwrap_or("NO ACTION").trim().to_ascii_uppercase();
+    if FK_ACTIONS.contains(&value.as_str()) {
+        value
+    } else {
+        "NO ACTION".to_string()
+    }
+}
+
+fn fk_ref_schema(dialect: Dialect, schema: &str, fk: &ForeignKeyDesign) -> String {
+    if matches!(dialect, Dialect::Mysql | Dialect::Mariadb) {
+        return schema.to_string();
+    }
+    fk.ref_schema
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(schema)
+        .to_string()
+}
+
+fn foreign_key_sql(
+    dialect: Dialect,
+    schema: &str,
+    design: &TableDesign,
+    fk: &ForeignKeyDesign,
+) -> String {
+    let name = quote_ident(dialect, fk.name.trim());
+    let cols: Vec<String> = fk
+        .columns
+        .iter()
+        .map(|column| quote_ident(dialect, column.trim()))
+        .collect();
+    let ref_schema = fk_ref_schema(dialect, schema, fk);
+    let ref_table = qualify(dialect, &ref_schema, fk.ref_table.trim());
+    let ref_cols: Vec<String> = fk
+        .ref_columns
+        .iter()
+        .map(|column| quote_ident(dialect, column.trim()))
+        .collect();
+    let _ = design;
+    format!(
+        "CONSTRAINT {name} FOREIGN KEY ({}) REFERENCES {ref_table} ({}) ON DELETE {} ON UPDATE {}",
+        cols.join(", "),
+        ref_cols.join(", "),
+        normalize_action(fk.on_delete.as_deref()),
+        normalize_action(fk.on_update.as_deref())
+    )
+}
+
+fn drop_fk_sql(dialect: Dialect, target: &str, name: &str) -> String {
+    match dialect {
+        Dialect::Mysql | Dialect::Mariadb => format!(
+            "ALTER TABLE {target} DROP FOREIGN KEY {}",
+            quote_ident(dialect, name)
+        ),
+        _ => format!(
+            "ALTER TABLE {target} DROP CONSTRAINT {}",
+            quote_ident(dialect, name)
+        ),
+    }
+}
+
+fn add_fk_sql(
+    dialect: Dialect,
+    schema: &str,
+    target: &str,
+    design: &TableDesign,
+    fk: &ForeignKeyDesign,
+) -> String {
+    format!(
+        "ALTER TABLE {target} ADD {}",
+        foreign_key_sql(dialect, schema, design, fk)
+    )
+}
+
+fn column_touched(old: &str, design: &TableDesign, original: &TableSchema) -> bool {
+    let Some(prev) = original.columns.iter().find(|column| column.name == old) else {
+        return false;
+    };
+    let still = design.columns.iter().find(|column| {
+        column.original_name.as_deref() == Some(old)
+            || (column.original_name.is_none() && column.name == old)
+    });
+    match still {
+        None => true,
+        Some(column) => column.name != old || column.type_name != prev.type_name,
+    }
+}
+
+fn fk_equals(
+    dialect: Dialect,
+    schema: &str,
+    design: &TableDesign,
+    fk: &ForeignKeyDesign,
+    prev: &ForeignKeyInfo,
+) -> bool {
+    let same = |left: &str, right: &str| left.eq_ignore_ascii_case(right);
+    if fk.name.trim() != prev.name {
+        return false;
+    }
+    let next_schema = fk_ref_schema(dialect, schema, fk);
+    let prev_schema = if prev.ref_schema.trim().is_empty() {
+        schema.to_string()
+    } else {
+        prev.ref_schema.clone()
+    };
+    if !same(&next_schema, &prev_schema) || !same(fk.ref_table.trim(), prev.ref_table.trim()) {
+        return false;
+    }
+    if prev.columns.len() != fk.columns.len() || prev.ref_columns.len() != fk.ref_columns.len() {
+        return false;
+    }
+    for (left, right) in prev.columns.iter().zip(fk.columns.iter()) {
+        if !same(left.trim(), right.trim()) {
+            return false;
+        }
+    }
+    for (left, right) in prev.ref_columns.iter().zip(fk.ref_columns.iter()) {
+        if !same(left.trim(), right.trim()) {
+            return false;
+        }
+    }
+    let _ = design;
+    normalize_action(prev.on_delete.as_deref()) == normalize_action(fk.on_delete.as_deref())
+        && normalize_action(prev.on_update.as_deref()) == normalize_action(fk.on_update.as_deref())
+}
+
+fn validate_foreign_keys(_dialect: Dialect, _schema: &str, design: &TableDesign) -> AppResult<()> {
+    let mut names = HashSet::new();
+    for fk in &design.foreign_keys {
+        let name = fk.name.trim();
+        if name.is_empty() {
+            return Err(AppError::validation("Every foreign key needs a name."));
+        }
+        if !names.insert(name.to_lowercase()) {
+            return Err(AppError::validation(format!(
+                "Duplicate foreign key name: {name}"
+            )));
+        }
+        if fk.columns.is_empty() {
+            return Err(AppError::validation(format!(
+                "Foreign key {name} needs at least one column pair."
+            )));
+        }
+        if fk.columns.len() != fk.ref_columns.len() {
+            return Err(AppError::validation(format!(
+                "Foreign key {name} needs a referenced column for every local column."
+            )));
+        }
+        if fk.ref_table.trim().is_empty() {
+            return Err(AppError::validation(format!(
+                "Foreign key {name} needs a referenced table."
+            )));
+        }
+        for action in [fk.on_delete.as_deref(), fk.on_update.as_deref()] {
+            if let Some(raw) = action {
+                let value = raw.trim().to_ascii_uppercase();
+                if !FK_ACTIONS.contains(&value.as_str()) {
+                    return Err(AppError::validation(format!(
+                        "Foreign key {name} has an unsupported action: {raw}"
+                    )));
+                }
+            }
+        }
+        let delete_action = normalize_action(fk.on_delete.as_deref());
+        let update_action = normalize_action(fk.on_update.as_deref());
+        let mut local_columns = HashSet::new();
+        for (index, column) in fk.columns.iter().enumerate() {
+            let column = column.trim();
+            if column.is_empty() {
+                return Err(AppError::validation(format!(
+                    "Foreign key {name} has an empty local column."
+                )));
+            }
+            if !local_columns.insert(column.to_lowercase()) {
+                return Err(AppError::validation(format!(
+                    "Foreign key {name} repeats local column {column}."
+                )));
+            }
+            let table_column = design
+                .columns
+                .iter()
+                .find(|design_column| design_column.name.trim().eq_ignore_ascii_case(column))
+                .ok_or_else(|| {
+                    AppError::validation(format!(
+                        "Foreign key {name} column {column} is not in the table."
+                    ))
+                })?;
+            if (delete_action == "SET NULL" || update_action == "SET NULL")
+                && !table_column.nullable
+            {
+                return Err(AppError::validation(format!(
+                    "Foreign key {name} uses SET NULL on NOT NULL column {column}."
+                )));
+            }
+            let ref_column = fk.ref_columns[index].trim();
+            if ref_column.is_empty() {
+                return Err(AppError::validation(format!(
+                    "Foreign key {name} needs a referenced column for {column}."
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn create_table_sql(dialect: Dialect, schema: &str, d: &TableDesign) -> AppResult<Vec<String>> {
     if d.name.trim().is_empty() {
         return Err(AppError::validation("Table name is required."));
@@ -118,6 +333,7 @@ fn create_table_sql(dialect: Dialect, schema: &str, d: &TableDesign) -> AppResul
         }
     }
 
+    validate_foreign_keys(dialect, schema, d)?;
     let target = qualify(dialect, schema, &d.name);
     let mut defs: Vec<String> = Vec::new();
     for c in &d.columns {
@@ -144,6 +360,9 @@ fn create_table_sql(dialect: Dialect, schema: &str, d: &TableDesign) -> AppResul
                     .collect();
                 let kind = if idx.unique { "UNIQUE KEY" } else { "KEY" };
                 defs.push(format!("{kind} {name} ({})", cols.join(", ")));
+            }
+            for fk in &d.foreign_keys {
+                defs.push(foreign_key_sql(dialect, schema, d, fk));
             }
             let mut sql = format!("CREATE TABLE {target} (\n  {}\n)", defs.join(",\n  "));
             let engine = d.engine.clone().unwrap_or_else(|| "InnoDB".into());
@@ -189,6 +408,9 @@ fn create_table_sql(dialect: Dialect, schema: &str, d: &TableDesign) -> AppResul
                         cols.join(", ")
                     ));
                 }
+            }
+            for fk in &d.foreign_keys {
+                defs.push(foreign_key_sql(dialect, schema, d, fk));
             }
             let mut statements = vec![format!(
                 "CREATE TABLE {target} (\n  {}\n)",
@@ -240,12 +462,60 @@ fn alter_sql(
     d: &TableDesign,
     original: &TableSchema,
 ) -> AppResult<DdlPreview> {
+    validate_foreign_keys(dialect, schema, d)?;
     let original_name = d
         .original_name
         .clone()
         .unwrap_or_else(|| d.name.clone());
     let target = qualify(dialect, schema, &original_name);
-    let mut statements: Vec<String> = Vec::new();
+    let mut fk_drops: Vec<String> = Vec::new();
+    let mut fk_adds: Vec<String> = Vec::new();
+    let mut matched_fks: HashSet<String> = HashSet::new();
+    for fk in &d.foreign_keys {
+        let name = fk.name.trim().to_string();
+        let matched = fk
+            .original_name
+            .clone()
+            .filter(|candidate| {
+                original
+                    .foreign_keys
+                    .iter()
+                    .any(|prev| prev.name == *candidate)
+            })
+            .or_else(|| {
+                original
+                    .foreign_keys
+                    .iter()
+                    .any(|prev| prev.name == name)
+                    .then_some(name.clone())
+            });
+        match matched {
+            None => fk_adds.push(add_fk_sql(dialect, schema, &target, d, fk)),
+            Some(old_name) => {
+                matched_fks.insert(old_name.clone());
+                let prev = original
+                    .foreign_keys
+                    .iter()
+                    .find(|prev| prev.name == old_name)
+                    .expect("matched foreign key");
+                let changed = !fk_equals(dialect, schema, d, fk, prev);
+                let touched = prev
+                    .columns
+                    .iter()
+                    .any(|column| column_touched(column, d, original));
+                if changed || touched {
+                    fk_drops.push(drop_fk_sql(dialect, &target, &old_name));
+                    fk_adds.push(add_fk_sql(dialect, schema, &target, d, fk));
+                }
+            }
+        }
+    }
+    for prev in &original.foreign_keys {
+        if !matched_fks.contains(&prev.name) {
+            fk_drops.push(drop_fk_sql(dialect, &target, &prev.name));
+        }
+    }
+    let mut statements: Vec<String> = fk_drops;
     let mut warnings: Vec<String> = Vec::new();
 
     let orig: BTreeMap<String, &ColumnInfo> = original
@@ -444,12 +714,7 @@ fn alter_sql(
             "Primary key changes are not applied by the designer. Use a SQL statement.".to_string(),
         );
     }
-    if !original.foreign_keys.is_empty() {
-        warnings.push(
-            "Foreign keys are shown in the designer but are not edited in this version."
-                .to_string(),
-        );
-    }
+    statements.extend(fk_adds);
     if d.name != original_name {
         statements.push(format!(
             "ALTER TABLE {target} RENAME TO {}",
@@ -491,6 +756,49 @@ pub fn build_ddl(
     }
 }
 
+async fn validate_fk_references(
+    state: &AppState,
+    id: &str,
+    database: &str,
+    schema: &str,
+    dialect: Dialect,
+    design: &TableDesign,
+) -> AppResult<()> {
+    for fk in &design.foreign_keys {
+        let name = fk.name.trim();
+        let ref_schema = fk_ref_schema(dialect, schema, fk);
+        let ref_table = fk.ref_table.trim();
+        let self_ref = ref_table.eq_ignore_ascii_case(design.name.trim())
+            && ref_schema.eq_ignore_ascii_case(schema);
+        let available: Vec<String> = if self_ref {
+            design
+                .columns
+                .iter()
+                .map(|column| column.name.clone())
+                .collect()
+        } else {
+            schema::get_table_schema(state, id, database, &ref_schema, ref_table)
+                .await?
+                .columns
+                .into_iter()
+                .map(|column| column.name)
+                .collect()
+        };
+        for ref_column in &fk.ref_columns {
+            let ref_column = ref_column.trim();
+            if !available
+                .iter()
+                .any(|column| column.eq_ignore_ascii_case(ref_column))
+            {
+                return Err(AppError::validation(format!(
+                    "Foreign key {name} references missing column {ref_schema}.{ref_table}.{ref_column}."
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub async fn preview_design(
     state: &AppState,
     id: &str,
@@ -499,12 +807,14 @@ pub async fn preview_design(
     design: &TableDesign,
 ) -> AppResult<DdlPreview> {
     let profile = db::profile(state, id)?;
+    validate_foreign_keys(profile.dialect, schema, design)?;
     let original = match &design.original_name {
         Some(name) if !name.is_empty() => {
             Some(schema::get_table_schema(state, id, database, schema, name).await?)
         }
         _ => None,
     };
+    validate_fk_references(state, id, database, schema, profile.dialect, design).await?;
     build_ddl(profile.dialect, schema, design, original.as_ref())
 }
 
@@ -594,6 +904,7 @@ mod tests {
                 columns: vec!["name".into()],
                 unique: false,
             }],
+            foreign_keys: vec![],
             comment: None,
             engine: Some("InnoDB".into()),
             charset: Some("utf8mb4".into()),
@@ -665,5 +976,174 @@ mod tests {
             .any(|s| s.contains("ADD COLUMN \"qty\"")));
         assert!(!ddl.statements.iter().any(|s| s.contains("ADD COLUMN \"id\"")));
         assert!(!ddl.statements.iter().any(|s| s.contains("DROP COLUMN")));
+    }
+
+    fn foreign_key(name: &str, original: Option<&str>, ref_table: &str, action: &str) -> ForeignKeyDesign {
+        ForeignKeyDesign {
+            name: name.into(),
+            original_name: original.map(str::to_string),
+            columns: vec!["name".into()],
+            ref_schema: None,
+            ref_table: ref_table.into(),
+            ref_columns: vec!["name".into()],
+            on_delete: Some(action.into()),
+            on_update: Some("NO ACTION".into()),
+        }
+    }
+
+    fn fk_info(name: &str, ref_table: &str, action: &str) -> ForeignKeyInfo {
+        ForeignKeyInfo {
+            name: name.into(),
+            columns: vec!["name".into()],
+            ref_schema: "public".into(),
+            ref_table: ref_table.into(),
+            ref_columns: vec!["name".into()],
+            on_delete: Some(action.into()),
+            on_update: Some("NO ACTION".into()),
+        }
+    }
+
+    fn original_table(foreign_keys: Vec<ForeignKeyInfo>) -> TableSchema {
+        TableSchema {
+            name: "t".into(),
+            columns: vec![
+                ColumnInfo {
+                    name: "id".into(),
+                    type_name: "int".into(),
+                    nullable: false,
+                    primary_key: true,
+                    default_value: None,
+                    auto_increment: true,
+                    comment: None,
+                },
+                ColumnInfo {
+                    name: "name".into(),
+                    type_name: "varchar(50)".into(),
+                    nullable: true,
+                    primary_key: false,
+                    default_value: None,
+                    auto_increment: false,
+                    comment: None,
+                },
+            ],
+            indexes: vec![],
+            foreign_keys,
+            comment: None,
+        }
+    }
+
+    #[test]
+    fn create_table_includes_foreign_keys_per_engine() {
+        let mut d = table("t", None);
+        d.foreign_keys.push(foreign_key("fk_parent", None, "parent", "CASCADE"));
+        let mysql = build_ddl(Dialect::Mysql, "keizdb", &d, None).expect("mysql");
+        assert!(mysql.statements[0].contains(
+            "CONSTRAINT `fk_parent` FOREIGN KEY (`name`) REFERENCES `keizdb`.`parent` (`name`) ON DELETE CASCADE ON UPDATE NO ACTION"
+        ));
+
+        let mut pg = d;
+        pg.foreign_keys[0].ref_schema = Some("analytics".into());
+        let pg_ddl = build_ddl(Dialect::Postgres, "public", &pg, None).expect("pg");
+        assert!(pg_ddl.statements[0].contains(
+            "CONSTRAINT \"fk_parent\" FOREIGN KEY (\"name\") REFERENCES \"analytics\".\"parent\" (\"name\") ON DELETE CASCADE ON UPDATE NO ACTION"
+        ));
+    }
+
+    #[test]
+    fn alter_adds_and_drops_foreign_keys() {
+        let original = original_table(vec![fk_info("fk_old", "parent", "CASCADE")]);
+        let mut added = table("t", Some("t"));
+        added.foreign_keys.push(foreign_key("fk_new", None, "parent", "CASCADE"));
+        let ddl = build_ddl(Dialect::Postgres, "public", &added, Some(&original)).expect("add");
+        assert!(ddl
+            .statements
+            .iter()
+            .any(|s| s == "ALTER TABLE \"public\".\"t\" DROP CONSTRAINT \"fk_old\""));
+        assert!(ddl
+            .statements
+            .iter()
+            .any(|s| s.contains("ADD CONSTRAINT \"fk_new\" FOREIGN KEY")));
+        assert!(
+            ddl.statements
+                .iter()
+                .position(|s| s.contains("DROP CONSTRAINT"))
+                < ddl.statements
+                    .iter()
+                    .position(|s| s.contains("ADD CONSTRAINT"))
+        );
+
+        let mut dropped = table("t", Some("t"));
+        dropped.foreign_keys.clear();
+        let mysql = build_ddl(Dialect::Mysql, "keizdb", &dropped, Some(&original)).expect("drop");
+        assert!(mysql
+            .statements
+            .iter()
+            .any(|s| s == "ALTER TABLE `keizdb`.`t` DROP FOREIGN KEY `fk_old`"));
+    }
+
+    #[test]
+    fn alter_changes_a_foreign_key_and_keeps_unchanged_ones() {
+        let original = original_table(vec![fk_info("fk_parent", "parent", "CASCADE")]);
+        let mut unchanged = table("t", Some("t"));
+        unchanged.foreign_keys.push(foreign_key("fk_parent", Some("fk_parent"), "parent", "CASCADE"));
+        let ddl = build_ddl(Dialect::Postgres, "public", &unchanged, Some(&original)).expect("same");
+        assert!(!ddl.statements.iter().any(|s| s.contains("fk_parent")));
+
+        let mut changed = table("t", Some("t"));
+        changed
+            .foreign_keys
+            .push(foreign_key("fk_parent", Some("fk_parent"), "other", "CASCADE"));
+        let ddl = build_ddl(Dialect::Postgres, "public", &changed, Some(&original)).expect("change");
+        assert!(ddl.statements.iter().any(|s| s.contains("DROP CONSTRAINT")));
+        assert!(ddl.statements.iter().any(|s| s.contains("ADD CONSTRAINT")));
+    }
+
+    #[test]
+    fn alter_drops_and_readds_a_foreign_key_when_its_column_type_changes() {
+        let original = original_table(vec![fk_info("fk_parent", "parent", "CASCADE")]);
+        let mut d = table("t", Some("t"));
+        d.foreign_keys.push(foreign_key("fk_parent", Some("fk_parent"), "parent", "CASCADE"));
+        d.columns[1].type_name = "varchar(100)".into();
+        let ddl = build_ddl(Dialect::Mysql, "keizdb", &d, Some(&original)).expect("touched");
+        assert!(ddl.statements.iter().any(|s| s.contains("DROP FOREIGN KEY")));
+        assert!(ddl.statements.iter().any(|s| s.contains("ADD CONSTRAINT")));
+        let drop = ddl
+            .statements
+            .iter()
+            .position(|s| s.contains("DROP FOREIGN KEY"))
+            .expect("drop");
+        let modify = ddl
+            .statements
+            .iter()
+            .position(|s| s.contains("MODIFY COLUMN"))
+            .expect("modify");
+        let add = ddl
+            .statements
+            .iter()
+            .position(|s| s.contains("ADD CONSTRAINT"))
+            .expect("add");
+        assert!(drop < modify && modify < add);
+    }
+
+    #[test]
+    fn refuses_set_null_on_a_not_null_column_and_bad_names() {
+        let mut d = table("t", None);
+        let mut set_null = foreign_key("fk_bad", None, "parent", "SET NULL");
+        set_null.columns = vec!["id".into()];
+        set_null.ref_columns = vec!["id".into()];
+        d.foreign_keys.push(set_null);
+        let error = build_ddl(Dialect::Postgres, "public", &d, None).unwrap_err();
+        assert!(error.message.contains("SET NULL"));
+
+        let mut duplicate = table("t", None);
+        duplicate.foreign_keys.push(foreign_key("fk_one", None, "parent", "CASCADE"));
+        duplicate.foreign_keys.push(foreign_key("FK_ONE", None, "other", "CASCADE"));
+        let error = build_ddl(Dialect::Postgres, "public", &duplicate, None).unwrap_err();
+        assert!(error.message.contains("Duplicate foreign key name"));
+
+        let mut missing = table("t", None);
+        missing.foreign_keys.push(foreign_key("", None, "parent", "CASCADE"));
+        let error = build_ddl(Dialect::Postgres, "public", &missing, None).unwrap_err();
+        assert!(error.message.contains("needs a name"));
     }
 }

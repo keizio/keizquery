@@ -115,6 +115,19 @@ impl ProfileStore {
         Ok(profile)
     }
 
+    pub fn rename_database(&self, id: &str, old: &str, new: &str) -> AppResult<bool> {
+        let mut items = self.items.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(profile) = items.iter_mut().find(|p| p.id == id) else {
+            return Ok(false);
+        };
+        if profile.database.as_deref() != Some(old) {
+            return Ok(false);
+        }
+        profile.database = Some(new.to_string());
+        self.persist(&items)?;
+        Ok(true)
+    }
+
     pub fn remove(&self, id: &str) -> AppResult<()> {
         let mut items = self.items.lock().unwrap_or_else(|e| e.into_inner());
         items.retain(|p| p.id != id);

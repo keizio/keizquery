@@ -11,6 +11,7 @@ import {
   Download,
   Eye,
   FilePlus,
+  FileCode,
   Folder,
   FolderOpen,
   GitCompare,
@@ -46,6 +47,8 @@ import {
   toIpcError,
   type ConnectionProfile,
   type DbObject,
+  type IpcError,
+  type SavedQuery,
 } from "../../lib/ipc";
 import { DIALECTS } from "../../lib/dialect";
 import { copyText } from "../../lib/clipboard";
@@ -63,6 +66,8 @@ import { CompareDialog } from "../compare/CompareDialog";
 import { SchemaCompareDialog } from "../compare/SchemaCompareDialog";
 import { JobsDialog } from "../ops/JobsDialog";
 import { UsersDialog } from "../ops/UsersDialog";
+import { NameDialog } from "../ui/NameDialog";
+import { RenameDialog } from "../designer/RenameDialog";
 
 interface MenuState {
   x: number;
@@ -114,6 +119,13 @@ function isSystemDatabase(name: string): boolean {
   );
 }
 
+function isProtectedRenameDatabase(name: string): boolean {
+  return (
+    isSystemDatabase(name) ||
+    ["postgres", "template0", "template1"].includes(name)
+  );
+}
+
 function databaseNameProblem(name: string): string | null {
   if (!name.trim()) return "Database name is required.";
   if (new TextEncoder().encode(name).length > 63) {
@@ -151,6 +163,7 @@ export function Sidebar() {
     disconnect,
     refreshNamespaces,
     loadNamespace,
+    reloadNamespace,
     setDatabaseExpanded,
     setSchemaExpanded,
     setConnectionExpanded,
@@ -163,6 +176,13 @@ export function Sidebar() {
     openErDiagram,
     requestTerminal,
     sidebarWidth,
+    tabs,
+    savedQueries,
+    saveSavedQuery,
+    deleteSavedQuery,
+    openSavedQuery,
+    applyRename,
+    updateTab,
   } = useApp();
   const { notify } = useToast();
 
@@ -215,6 +235,18 @@ export function Sidebar() {
   const [renameTo, setRenameTo] = useState("");
   const [renameError, setRenameError] = useState<string | null>(null);
   const [renaming, setRenaming] = useState(false);
+  const [renameQuery, setRenameQuery] = useState<SavedQuery | null>(null);
+  const [renameQuerySaving, setRenameQuerySaving] = useState(false);
+  const [renameQueryError, setRenameQueryError] = useState<IpcError | null>(null);
+  const [deleteQueryTarget, setDeleteQueryTarget] = useState<SavedQuery | null>(null);
+  const [deletingQuery, setDeletingQuery] = useState(false);
+  const [renameObject, setRenameObject] = useState<{
+    objectKind: "table" | "database";
+    connectionId: string;
+    database: string;
+    schema: string;
+    name: string;
+  } | null>(null);
   const [compare, setCompare] = useState<{
     connectionId: string;
     database: string;
@@ -505,6 +537,31 @@ export function Sidebar() {
             true,
           ),
       },
+      {
+        label: "Rename…",
+        icon: <Pencil size={13} />,
+        disabled:
+          runtime.profile.readOnly ||
+          isProtectedRenameDatabase(database) ||
+          runtime.profile.dialect !== "postgres",
+        hint: isProtectedRenameDatabase(database)
+          ? "System database"
+          : runtime.profile.readOnly
+            ? "Read-only connection"
+            : runtime.profile.dialect === "mongodb"
+              ? "Database rename is available for PostgreSQL only"
+              : runtime.profile.dialect !== "postgres"
+                ? "MySQL/MariaDB cannot rename a database"
+                : undefined,
+        onSelect: () =>
+          setRenameObject({
+            objectKind: "database",
+            connectionId: runtime.profile.id,
+            database,
+            schema,
+            name: database,
+          }),
+      },
       { label: "", separator: true },
       {
         label: "Drop database…",
@@ -636,6 +693,24 @@ export function Sidebar() {
       },
       ...(!mongo
         ? [
+            {
+              label: "Rename…",
+              icon: <Pencil size={13} />,
+              disabled: isView || runtime.profile.readOnly,
+              hint: isView
+                ? "Use SQL to rename a view"
+                : runtime.profile.readOnly
+                  ? "Read-only connection"
+                  : undefined,
+              onSelect: () =>
+                setRenameObject({
+                  objectKind: "table",
+                  connectionId: runtime.profile.id,
+                  database,
+                  schema,
+                  name: object.name,
+                }),
+            },
             {
               label: "Design table",
               icon: <Pencil size={13} />,
@@ -1089,9 +1164,209 @@ export function Sidebar() {
     !dropTarget.view &&
     dropRemainingObjects === 0;
 
+  const afterRename = async (newName: string) => {
+    const target = renameObject;
+    if (!target) return;
+    if (target.objectKind === "table") {
+      applyRename("table", target.database, target.schema, target.name, newName);
+      await reloadNamespace(target.connectionId, target.database, target.schema);
+      setRenameObject(null);
+      notify(
+        `Renamed ${target.name} to ${newName}. Query SQL that mentions the old name may need editing.`,
+        "success",
+      );
+      return;
+    }
+    applyRename(
+      "database",
+      target.database,
+      target.schema,
+      target.name,
+      newName,
+    );
+    await refreshNamespaces(target.connectionId);
+    await refreshProfiles();
+    setRenameObject(null);
+    notify(
+      `Renamed database ${target.name} to ${newName}. Query SQL that mentions the old name may need editing.`,
+      "success",
+    );
+  };
+
+  const savedQueryItems = (query: SavedQuery): MenuItem[] => [
+    {
+      label: "Open",
+      icon: <FileCode size={13} />,
+      onSelect: () => void openSavedQuery(query),
+    },
+    {
+      label: "Rename…",
+      icon: <Pencil size={13} />,
+      onSelect: () => {
+        setRenameQueryError(null);
+        setRenameQuery(query);
+      },
+    },
+    {
+      label: "Delete…",
+      icon: <Trash size={13} />,
+      danger: true,
+      onSelect: () => setDeleteQueryTarget(query),
+    },
+    { label: "", separator: true },
+    {
+      label: "Copy SQL",
+      icon: <Copy size={13} />,
+      onSelect: () => void copy(query.sql, "SQL"),
+    },
+    {
+      label: "Copy name",
+      icon: <Copy size={13} />,
+      onSelect: () => void copy(query.name),
+    },
+  ];
+
+  const savedQueryGroup = (
+    queries: SavedQuery[],
+    label: string,
+    groupKey: string,
+    level: number,
+    root = false,
+  ) => {
+    if (queries.length === 0) return null;
+    const open = groupState[groupKey] ?? true;
+    return (
+      <div
+        key={groupKey}
+        className={clsx("tree-group", root && "tree-root-group")}
+      >
+        <button
+          type="button"
+          className="tree-group-head"
+          aria-expanded={open}
+          onClick={() =>
+            setGroupState((current) => ({ ...current, [groupKey]: !open }))
+          }
+        >
+          {open ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
+          <span>{label}</span>
+          <span className="tree-count">{queries.length}</span>
+        </button>
+        {open ? (
+          <div role="group" aria-label={label}>
+            {queries.map((query) => {
+              const rowKey = `query:${query.id}`;
+              return (
+                <div
+                  key={query.id}
+                  className={clsx(
+                    "tree-row",
+                    "tree-obj-row",
+                    selected === rowKey && "tree-row-selected",
+                  )}
+                  role="treeitem"
+                  aria-level={level}
+                  tabIndex={0}
+                  title={query.sql}
+                  onClick={() => setSelected(rowKey)}
+                  onDoubleClick={() => void openSavedQuery(query)}
+                  onContextMenu={(event) => openMenu(event, savedQueryItems(query))}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter") {
+                      event.preventDefault();
+                      void openSavedQuery(query);
+                    }
+                    openMenuFromKey(event, savedQueryItems(query));
+                  }}
+                >
+                  <span className="tree-twist" aria-hidden="true" />
+                  <FileCode size={12} className="tree-icon-obj" />
+                  <span className="tree-name">{query.name}</span>
+                  {query.dialect ? (
+                    <span className="tree-detail">{query.dialect}</span>
+                  ) : null}
+                </div>
+              );
+            })}
+          </div>
+        ) : null}
+      </div>
+    );
+  };
+
+  const submitRenameQuery = async (name: string) => {
+    const query = renameQuery;
+    if (!query) return;
+    setRenameQuerySaving(true);
+    setRenameQueryError(null);
+    try {
+      const saved = await saveSavedQuery({
+        id: query.id,
+        connectionId: query.connectionId,
+        name,
+        sql: query.sql,
+        database: query.database,
+        schema: query.schema,
+        dialect: query.dialect,
+      });
+      for (const tab of tabs) {
+        if (tab.kind === "query" && tab.savedQueryId === saved.id) {
+          updateTab(tab.id, (current) =>
+            current.kind === "query" ? { ...current, title: saved.name } : current,
+          );
+        }
+      }
+      setRenameQuery(null);
+      notify(`Renamed query to “${saved.name}”.`, "success");
+    } catch (error) {
+      setRenameQueryError(toIpcError(error));
+    } finally {
+      setRenameQuerySaving(false);
+    }
+  };
+
+  const removeSavedQuery = async () => {
+    const query = deleteQueryTarget;
+    if (!query) return;
+    setDeletingQuery(true);
+    try {
+      await deleteSavedQuery(query.id);
+      for (const tab of tabs) {
+        if (tab.kind === "query" && tab.savedQueryId === query.id) {
+          updateTab(tab.id, (current) =>
+            current.kind === "query"
+              ? {
+                  ...current,
+                  savedQueryId: null,
+                  title: `${query.name} (deleted)`,
+                  dirty: true,
+                }
+              : current,
+          );
+        }
+      }
+      setDeleteQueryTarget(null);
+      notify(
+        "Query deleted. Open tabs keep their SQL and will ask for a new name on Save.",
+        "success",
+      );
+    } catch (error) {
+      notify(toIpcError(error).message, "error");
+    } finally {
+      setDeletingQuery(false);
+    }
+  };
+
   const visibleProfiles = useMemo(() => {    if (!filter.trim()) return profiles;
     return profiles.filter((profile) => {
       if (isMatch(profile.name)) return true;
+      if (
+        savedQueries.some(
+          (query) => query.connectionId === profile.id && isMatch(query.name),
+        )
+      ) {
+        return true;
+      }
       const runtime = runtimes[profile.id];
       if (!runtime) return false;
       return runtime.namespaces.some((namespace) => {
@@ -1106,7 +1381,7 @@ export function Sidebar() {
         return namespace.objects.some((object) => isMatch(object.name));
       });
     });
-  }, [profiles, filter, isMatch, runtimes]);
+  }, [profiles, filter, isMatch, runtimes, savedQueries]);
 
   const createDatabaseMongo = createDatabase
     ? runtimes[createDatabase.connectionId]?.profile.dialect === "mongodb"
@@ -1579,11 +1854,28 @@ export function Sidebar() {
             />
           ) : null}
 
+          {savedQueryGroup(
+            savedQueries.filter(
+              (query) => query.connectionId === null && isMatch(query.name),
+            ),
+            "Shared queries",
+            "queries:shared",
+            2,
+            true,
+          )}
+
           {visibleProfiles.map((profile) => {
             const runtime = runtimes[profile.id];
             if (!runtime) return null;
             const connected = runtime.status === "connected";
-            const showChildren = connected && (filter.trim() ? true : runtime.expanded);
+            const connectionQueries = savedQueries.filter(
+              (query) =>
+                query.connectionId === profile.id &&
+                (isMatch(profile.name) || isMatch(query.name)),
+            );
+            const showChildren =
+              (connected || connectionQueries.length > 0) &&
+              (filter.trim() ? true : runtime.expanded);
             const meta = DIALECTS[profile.dialect];
             return (
               <div key={profile.id} className="tree-conn">
@@ -1734,6 +2026,12 @@ export function Sidebar() {
                           : "Connected, loading namespaces…"}
                       </div>
                     ) : null}
+                    {savedQueryGroup(
+                      connectionQueries,
+                      "Queries",
+                      `queries:${profile.id}`,
+                      2,
+                    )}
                     {runtime.namespaces.map((namespace) => renderDatabase(runtime, namespace))}
                   </div>
                 ) : null}
@@ -2190,6 +2488,46 @@ export function Sidebar() {
           }
           onConfirm={() => void runDropSchema()}
           onClose={() => setDropSchema(null)}
+        />
+      ) : null}
+      {renameQuery ? (
+        <NameDialog
+          title="Rename query"
+          subtitle={
+            renameQuery.connectionId === null
+              ? "Shared query"
+              : profiles.find((profile) => profile.id === renameQuery.connectionId)?.name
+          }
+          initialName={renameQuery.name}
+          submitLabel="Rename query"
+          saving={renameQuerySaving}
+          error={renameQueryError}
+          onSubmit={(name) => void submitRenameQuery(name)}
+          onClose={() => {
+            if (!renameQuerySaving) setRenameQuery(null);
+          }}
+        />
+      ) : null}
+      {deleteQueryTarget ? (
+        <ConfirmDialog
+          title={`Delete query “${deleteQueryTarget.name}”?`}
+          tone="danger"
+          confirmLabel="Delete query"
+          busy={deletingQuery}
+          message="The saved query is removed from queries.json. SQL in open tabs stays, and those tabs will ask for a new name on Save."
+          onConfirm={() => void removeSavedQuery()}
+          onClose={() => setDeleteQueryTarget(null)}
+        />
+      ) : null}
+      {renameObject ? (
+        <RenameDialog
+          connectionId={renameObject.connectionId}
+          database={renameObject.database}
+          schema={renameObject.schema}
+          objectKind={renameObject.objectKind}
+          name={renameObject.name}
+          onRenamed={afterRename}
+          onClose={() => setRenameObject(null)}
         />
       ) : null}
       {renameCollection ? (

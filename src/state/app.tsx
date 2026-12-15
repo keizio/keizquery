@@ -11,19 +11,31 @@ import {
 import {
   appInfo as fetchAppInfo,
   connectConnection,
+  deleteSavedQuery as deleteSavedQueryIpc,
   disconnectConnection,
   listConnections,
   listDatabases,
   listObjects,
+  listSavedQueries,
   listSchemas,
+  saveSavedQuery as saveSavedQueryIpc,
   toIpcError,
   type AppInfo,
   type ConnectionInfo,
   type ConnectionProfile,
   type DbObject,
   type IpcError,
+  type SavedQuery,
+  type SavedQueryInput,
 } from "../lib/ipc";
-import { newId, loadPrefs, savePrefs, type Prefs } from "../lib/storage";
+import {
+  newId,
+  loadPrefs,
+  savePrefs,
+  legacySnippets,
+  finishLegacySnippetMigration,
+  type Prefs,
+} from "../lib/storage";
 import { useToast } from "../components/ui/Toast";
 
 export type TabKind =
@@ -45,6 +57,7 @@ export interface QueryDocTab extends TabBase {
   database: string;
   schema: string;
   sql: string;
+  savedQueryId: string | null;
 }
 
 export interface TableDataDocTab extends TabBase {
@@ -76,6 +89,7 @@ export interface ErDocTab extends TabBase {
   connectionId: string;
   database: string;
   schema: string;
+  reload: number;
 }
 
 export type DocTab =
@@ -114,6 +128,18 @@ interface AppStore {
   profilesLoading: boolean;
   profilesError: IpcError | null;
   refreshProfiles: () => Promise<void>;
+  savedQueries: SavedQuery[];
+  refreshSavedQueries: () => Promise<void>;
+  saveSavedQuery: (input: SavedQueryInput) => Promise<SavedQuery>;
+  deleteSavedQuery: (id: string) => Promise<void>;
+  openSavedQuery: (query: SavedQuery) => Promise<void>;
+  applyRename: (
+    objectKind: "table" | "database",
+    database: string,
+    schema: string,
+    oldName: string,
+    newName: string,
+  ) => void;
   runtimes: Record<string, ConnectionRuntime>;
   connect: (id: string) => Promise<boolean>;
   disconnect: (id: string) => Promise<void>;
@@ -221,6 +247,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [profiles, setProfiles] = useState<ConnectionProfile[]>([]);
   const [profilesLoading, setProfilesLoading] = useState(true);
   const [profilesError, setProfilesError] = useState<IpcError | null>(null);
+  const [savedQueries, setSavedQueries] = useState<SavedQuery[]>([]);
   const [runtimes, setRuntimes] = useState<Record<string, ConnectionRuntime>>({});
   const [tabs, setTabs] = useState<DocTab[]>([]);
   const [activeTabId, setActiveTabId] = useState<string | null>(null);
@@ -240,6 +267,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const queryCounter = useRef(1);
   const terminalNonce = useRef(0);
   const profileRef = useRef<ConnectionProfile[]>([]);
+  const savedQueriesRef = useRef<SavedQuery[]>([]);
 
   useEffect(() => {
     tabsRef.current = tabs;
@@ -275,6 +303,16 @@ export function AppProvider({ children }: { children: ReactNode }) {
       }
       runtimesRef.current = next;
       setRuntimes(next);
+      const queries = await listSavedQueries().catch(() => null);
+      if (queries) {
+        const sorted = [...queries].sort(
+          (left, right) =>
+            left.name.toLowerCase().localeCompare(right.name.toLowerCase()) ||
+            left.id.localeCompare(right.id),
+        );
+        savedQueriesRef.current = sorted;
+        setSavedQueries(sorted);
+      }
     } catch (error) {
       setProfilesError(toIpcError(error));
     } finally {
@@ -282,12 +320,99 @@ export function AppProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
+  const sortQueries = (items: SavedQuery[]) =>
+    [...items].sort(
+      (left, right) =>
+        left.name.toLowerCase().localeCompare(right.name.toLowerCase()) ||
+        left.id.localeCompare(right.id),
+    );
+
+  const commitSavedQueries = useCallback((next: SavedQuery[]) => {
+    savedQueriesRef.current = next;
+    setSavedQueries(next);
+  }, []);
+
+  const refreshSavedQueries = useCallback(async () => {
+    try {
+      commitSavedQueries(sortQueries(await listSavedQueries()));
+    } catch {
+      // Keep the previous list; the tree stays usable.
+    }
+  }, [commitSavedQueries]);
+
+  const saveSavedQuery = useCallback(
+    async (input: SavedQueryInput) => {
+      const saved = await saveSavedQueryIpc(input);
+      const current = savedQueriesRef.current;
+      const next = current.some((query) => query.id === saved.id)
+        ? current.map((query) => (query.id === saved.id ? saved : query))
+        : [...current, saved];
+      commitSavedQueries(sortQueries(next));
+      return saved;
+    },
+    [commitSavedQueries],
+  );
+
+  const deleteSavedQuery = useCallback(
+    async (id: string) => {
+      await deleteSavedQueryIpc(id);
+      commitSavedQueries(savedQueriesRef.current.filter((query) => query.id !== id));
+    },
+    [commitSavedQueries],
+  );
+
   useEffect(() => {
     void refreshProfiles();
     fetchAppInfo()
       .then(setAppInfo)
       .catch(() => setAppInfo(null));
   }, [refreshProfiles]);
+
+  useEffect(() => {
+    let alive = true;
+    void (async () => {
+      await refreshSavedQueries();
+      const legacy = legacySnippets();
+      if (legacy.length === 0) {
+        finishLegacySnippetMigration();
+        return;
+      }
+      try {
+        const names = new Set(
+          savedQueriesRef.current
+            .filter((query) => query.connectionId === null)
+            .map((query) => query.name.toLowerCase()),
+        );
+        for (const snippet of legacy) {
+          if (savedQueriesRef.current.some((query) => query.id === snippet.id)) continue;
+          const base = snippet.name.trim() || "Snippet";
+          let name = base;
+          let suffix = 2;
+          while (names.has(name.toLowerCase())) {
+            name = `${base} (${suffix})`;
+            suffix += 1;
+          }
+          const saved = await saveSavedQuery({
+            id: snippet.id,
+            connectionId: null,
+            name,
+            sql: snippet.sql,
+            database: null,
+            schema: null,
+            dialect: snippet.dialect === "any" ? null : snippet.dialect,
+          });
+          if (!alive) return;
+          names.add(saved.name.toLowerCase());
+        }
+        finishLegacySnippetMigration();
+      } catch {
+        // Keep the legacy snippets and retry on the next launch.
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, [refreshSavedQueries, saveSavedQuery]);
 
   const patchRuntime = useCallback(
     (id: string, updater: (runtime: ConnectionRuntime) => ConnectionRuntime) => {
@@ -714,6 +839,55 @@ export function AppProvider({ children }: { children: ReactNode }) {
     [activeTabId, commitTabs],
   );
 
+  const applyRename = useCallback(
+    (
+      objectKind: "table" | "database",
+      database: string,
+      schema: string,
+      oldName: string,
+      newName: string,
+    ) => {
+      const next = tabsRef.current.map((tab) => {
+        if (objectKind === "table") {
+          if (
+            (tab.kind === "table-data" || tab.kind === "designer") &&
+            tab.database === database &&
+            tab.schema === schema &&
+            tab.table === oldName
+          ) {
+            return { ...tab, table: newName, title: newName };
+          }
+          if (
+            tab.kind === "er-diagram" &&
+            tab.database === database &&
+            tab.schema === schema
+          ) {
+            return { ...tab, reload: tab.reload + 1 };
+          }
+          return tab;
+        }
+        if (tab.kind === "query" && tab.database === database) {
+          return { ...tab, database: newName };
+        }
+        if (tab.kind === "table-data" && tab.database === database) {
+          return { ...tab, database: newName };
+        }
+        if (tab.kind === "designer" && tab.database === database) {
+          return { ...tab, database: newName };
+        }
+        if (tab.kind === "mongo-collection" && tab.database === database) {
+          return { ...tab, database: newName };
+        }
+        if (tab.kind === "er-diagram" && tab.database === database) {
+          return { ...tab, database: newName, reload: tab.reload + 1 };
+        }
+        return tab;
+      });
+      commitTabs(next);
+    },
+    [commitTabs],
+  );
+
   const activate = useCallback((id: string) => {
     setActiveTabId(id);
   }, []);
@@ -768,6 +942,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         database: db,
         schema: targetSchema,
         sql,
+        savedQueryId: null,
       };
       commitTabs([...tabsRef.current, tab]);
       activate(tab.id);
@@ -781,6 +956,78 @@ export function AppProvider({ children }: { children: ReactNode }) {
       ensureConnected,
       loadSchemas,
       notify,
+    ],
+  );
+
+  const openSavedQuery = useCallback(
+    async (query: SavedQuery) => {
+      const existing = tabsRef.current.find(
+        (tab) => tab.kind === "query" && tab.savedQueryId === query.id,
+      );
+      if (existing) {
+        activate(existing.id);
+        return;
+      }
+      let connectionId = query.connectionId;
+      if (!connectionId) {
+        const matches = (profile: ConnectionProfile) => {
+          if (profile.dialect === "mongodb") return false;
+          if (!query.dialect) return true;
+          if (profile.dialect === query.dialect) return true;
+          return query.dialect === "mysql" && profile.dialect === "mariadb";
+        };
+        const candidates = profileRef.current.filter(matches);
+        const current = tabsRef.current.find((tab) => tab.id === activeTabId);
+        const currentId =
+          current && current.kind === "query" ? current.connectionId : null;
+        if (currentId && candidates.some((profile) => profile.id === currentId)) {
+          connectionId = currentId;
+        } else {
+          const connected = candidates.find(
+            (profile) => runtimesRef.current[profile.id]?.status === "connected",
+          );
+          connectionId = connected?.id ?? candidates[0]?.id ?? null;
+        }
+        if (!connectionId) {
+          notify(
+            "Connect to a matching SQL connection to open this shared query.",
+            "error",
+          );
+          return;
+        }
+      }
+      const profile = profileRef.current.find((item) => item.id === connectionId);
+      if (!profile || profile.dialect === "mongodb") {
+        notify("Saved queries are for SQL connections only.", "error");
+        return;
+      }
+      const database = query.database ?? defaultDatabase(connectionId);
+      if (!database) {
+        notify("This connection has no database to query.", "error");
+        return;
+      }
+      const schema = query.schema ?? defaultSchema(connectionId, database) ?? database;
+      const tab = await openQueryTab(connectionId, database, schema, query.sql);
+      if (!tab) return;
+      updateTab(tab.id, (current) =>
+        current.kind === "query"
+          ? {
+              ...current,
+              title: query.name,
+              savedQueryId: query.id,
+              dirty: false,
+            }
+          : current,
+      );
+    },
+    [
+      activate,
+      activeTabId,
+      defaultDatabase,
+      defaultSchema,
+      notify,
+      openQueryTab,
+      updateTab,
     ],
   );
 
@@ -918,6 +1165,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         connectionId,
         database,
         schema,
+        reload: 0,
       };
       commitTabs([...tabsRef.current, tab]);
       activate(tab.id);
@@ -973,6 +1221,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
       profilesLoading,
       profilesError,
       refreshProfiles,
+      savedQueries,
+      refreshSavedQueries,
+      saveSavedQuery,
+      deleteSavedQuery,
+      openSavedQuery,
+      applyRename,
       runtimes,
       connect,
       disconnect,
@@ -1016,6 +1270,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
       profilesLoading,
       profilesError,
       refreshProfiles,
+      savedQueries,
+      refreshSavedQueries,
+      saveSavedQuery,
+      deleteSavedQuery,
+      openSavedQuery,
+      applyRename,
       runtimes,
       connect,
       disconnect,

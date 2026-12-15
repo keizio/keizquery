@@ -16,6 +16,67 @@ Time box: one session. This is a prototype, not a production release.
 | 2 | MongoDB live: insert, find/filter/sort, update, delete, indexes, drop | **Pass** |
 | 3 | Desktop window completes one query end-to-end | **Pass** — connected "Demo MySQL" (127.0.0.1:13306), expanded `keizdb`, opened `keiz_demo` (3 rows in the grid at 23 ms), ran `SELECT name, qty FROM keiz_demo ORDER BY qty DESC` in a Query tab; result 3 rows in 2 ms. |
 
+## Increment: saved queries, rename and foreign-key editor (15 Dec)
+
+```bash
+pnpm build
+# exit 0; one >500 kB chunk warning
+
+cd src-tauri && cargo test --lib
+# 99 passed, 0 failed, 17 ignored
+
+# MySQL, MariaDB, PostgreSQL and MongoDB demo containers:
+cd src-tauri && cargo test --lib smoke -- --ignored --nocapture
+# 16 passed, 0 failed; the two TLS tests printed their KEIZQ_TLS_DIR hint
+
+pnpm screenshots
+# seven PNGs regenerated and reviewed
+```
+
+What the new tests cover:
+
+- `saved.rs`: create/update, shared vs per-connection scope, duplicate name
+  refusal (case-insensitive), missing profile refusal, Mongo-dialect refusal,
+  sorted list, delete, deleting a connection's queries, and atomic reload.
+- `rename.rs`: MySQL `RENAME TABLE`, PostgreSQL `ALTER TABLE … RENAME TO`,
+  PostgreSQL database `ALTER DATABASE … RENAME TO`, MySQL database refusal,
+  unchanged-name refusal, profile update, URI warning, and maintenance database
+  selection. Live smoke renames a table on MySQL, MariaDB and PostgreSQL (renamed
+  back before drop), and a temporary PostgreSQL database through `postgres`.
+- `ddl.rs`: FK inline in `CREATE TABLE` per engine, add/drop a key, change a key,
+  drop/re-add an untouched key when its column type changes (ordering: drop <
+  column change < add), `SET NULL` on a NOT NULL column, duplicate names and empty
+  names.
+- `crud_roundtrip` now also adds a `SET NULL` FK live, reads it back with
+  `ref_schema`, removes it through the designer and checks it is gone.
+- MySQL FK metadata is cast to `CHAR` in the introspection query; without that,
+  `referenced_table_name` and the action rules arrived as `VARBINARY` and were
+  silently decoded as empty/missing. This fixes FK names and actions shown in the
+  designer and ER for MySQL/MariaDB.
+
+UI review:
+
+- `overview.png` and `designer.png` show **Shared queries** at the root and a
+  **Queries** group under the PostgreSQL connection, without pushing the shared
+  group into a connection.
+- `designer.png` shows the editable **Foreign keys** section with **Add foreign
+  key** in place of the old read-only list.
+- `form.png` keeps “Save changes” and the row form layout unchanged.
+
+Not verified in this increment:
+
+- Desktop clicks for Save/Rename/Delete query, opening a saved query, or editing a
+  foreign key in the designer; only the Playwright screenshots and the Rust paths
+  were exercised. There is no frontend test harness.
+- The one-time Snippets → Shared queries migration in a real WebView; it is
+  idempotent by snippet id and exercised against the mock list only.
+- A live PostgreSQL database rename when another session is connected (the server
+  should reject it inline), the profile-database update during a live rename (unit
+  tested only), and a URI/database-name rewrite after rename (deliberately only
+  warned).
+- MySQL/MariaDB `SET DEFAULT` (server rejection), checks/triggers in the designer,
+  and FK recreation in backup/compare/data transfer (explicitly out of scope).
+
 ## Release automation (15 Dec)
 
 GitHub Actions now covers build and release:

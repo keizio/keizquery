@@ -70,6 +70,7 @@ fn design_from(schema: &TableSchema, dialect: Dialect) -> TableDesign {
                 unique: index.unique,
             })
             .collect(),
+        foreign_keys: vec![],
         comment: schema.comment.clone(),
         engine: if matches!(dialect, Dialect::Mysql | Dialect::Mariadb) {
             Some("InnoDB".to_string())

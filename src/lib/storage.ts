@@ -13,7 +13,7 @@ export interface HistoryEntry {
   error?: string;
 }
 
-export interface Snippet {
+export interface LegacySnippet {
   id: string;
   name: string;
   sql: string;
@@ -22,7 +22,8 @@ export interface Snippet {
 }
 
 const HISTORY_KEY = "keizquery.history.v1";
-const SNIPPETS_KEY = "keizquery.snippets.v1";
+const LEGACY_SNIPPETS_KEY = "keizquery.snippets.v1";
+const SNIPPETS_MIGRATED_KEY = "keizquery.snippets.migrated.v1";
 const PREFS_KEY = "keizquery.prefs.v1";
 
 function read<T>(key: string, fallback: T): T {
@@ -63,13 +64,25 @@ export function clearHistory(): HistoryEntry[] {
   return [];
 }
 
-export function loadSnippets(): Snippet[] {
-  const entries = read<Snippet[]>(SNIPPETS_KEY, []);
-  return Array.isArray(entries) ? entries : [];
+export function legacySnippets(): LegacySnippet[] {
+  try {
+    if (localStorage.getItem(SNIPPETS_MIGRATED_KEY)) return [];
+    const raw = localStorage.getItem(LEGACY_SNIPPETS_KEY);
+    if (!raw) return [];
+    const entries = JSON.parse(raw) as LegacySnippet[];
+    return Array.isArray(entries) ? entries.filter((entry) => typeof entry.sql === "string") : [];
+  } catch {
+    return [];
+  }
 }
 
-export function persistSnippets(entries: Snippet[]): void {
-  write(SNIPPETS_KEY, entries.slice(0, 200));
+export function finishLegacySnippetMigration(): void {
+  try {
+    localStorage.removeItem(LEGACY_SNIPPETS_KEY);
+    localStorage.setItem(SNIPPETS_MIGRATED_KEY, "1");
+  } catch {
+    // Keep the key for the next launch if storage is unavailable.
+  }
 }
 
 export interface Prefs {

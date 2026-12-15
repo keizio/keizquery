@@ -68,7 +68,12 @@ function schema(page, databaseName, schemaName) {
 }
 
 function object(page, name) {
-  return page.locator(".tree-row").filter({ hasText: name }).first();
+  return page
+    .locator(".tree-row")
+    .filter({
+      has: page.locator(".tree-name", { hasText: new RegExp(`^${name}$`) }),
+    })
+    .first();
 }
 
 async function waitForApp(page) {

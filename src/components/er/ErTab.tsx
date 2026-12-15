@@ -58,7 +58,7 @@ export function ErTab({ tab }: { tab: ErDocTab }) {
     } finally {
       setLoading(false);
     }
-  }, [layout, tab.connectionId, tab.database, tab.schema]);
+  }, [layout, tab.connectionId, tab.database, tab.reload, tab.schema]);
 
   useEffect(() => {
     void load();

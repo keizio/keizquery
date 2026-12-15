@@ -434,6 +434,7 @@ fn design_from(schema: &TableSchema, dialect: Dialect) -> TableDesign {
                 unique: index.unique,
             })
             .collect(),
+        foreign_keys: vec![],
         comment: schema.comment.clone(),
         engine: if family(dialect) == "mysql" {
             Some("InnoDB".to_string())

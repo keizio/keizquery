@@ -21,6 +21,7 @@ import {
   toIpcError,
   type ColumnDesign,
   type DdlPreview,
+  type ForeignKeyDesign,
   type IpcError,
   type IndexDesign,
   type TableDesign,
@@ -65,6 +66,7 @@ function createDesign(dialect: string): TableDesign {
       emptyColumn(2),
     ],
     indexes: [],
+    foreignKeys: [],
     comment: null,
     engine: dialect === "mysql" || dialect === "mariadb" ? "InnoDB" : null,
     charset: dialect === "mysql" || dialect === "mariadb" ? "utf8mb4" : null,
@@ -97,10 +99,392 @@ function fromSchema(schema: TableSchema): TableDesign {
         columns: [...index.columns],
         unique: index.unique,
       })),
+    foreignKeys: schema.foreignKeys.map((fk) => ({
+      name: fk.name,
+      originalName: fk.name,
+      columns: [...fk.columns],
+      refSchema: fk.refSchema,
+      refTable: fk.refTable,
+      refColumns: [...fk.refColumns],
+      onDelete: fk.onDelete,
+      onUpdate: fk.onUpdate,
+    })),
     comment: schema.comment,
     engine: null,
     charset: null,
   };
+}
+
+const FK_ACTIONS = [
+  "NO ACTION",
+  "RESTRICT",
+  "CASCADE",
+  "SET NULL",
+  "SET DEFAULT",
+];
+
+function sameName(left: string, right: string): boolean {
+  return left.trim().toLowerCase() === right.trim().toLowerCase();
+}
+
+function foreignKeyProblems(
+  design: TableDesign,
+  dialect: string,
+  schema: string,
+): string[] {
+  const problems: string[] = [];
+  const mysql = dialect === "mysql" || dialect === "mariadb";
+  const names = new Set<string>();
+  for (const fk of design.foreignKeys) {
+    const name = fk.name.trim();
+    if (!name) {
+      problems.push("Every foreign key needs a name.");
+    } else if (names.has(name.toLowerCase())) {
+      problems.push(`Foreign key name ${name} is used twice.`);
+    } else {
+      names.add(name.toLowerCase());
+    }
+    if (fk.columns.length === 0) {
+      problems.push(`Foreign key ${name || "(unnamed)"} needs at least one column pair.`);
+    }
+    if (fk.columns.length !== fk.refColumns.length) {
+      problems.push(`Foreign key ${name || "(unnamed)"} needs a referenced column for every local column.`);
+    }
+    if (!fk.refTable.trim()) {
+      problems.push(`Foreign key ${name || "(unnamed)"} needs a referenced table.`);
+    }
+    if (mysql && fk.refSchema && !sameName(fk.refSchema, schema)) {
+      problems.push(`Foreign key ${name || "(unnamed)"} must reference the current database on MySQL.`);
+    }
+    for (const action of [fk.onDelete, fk.onUpdate]) {
+      if (action && !FK_ACTIONS.includes(action.trim().toUpperCase())) {
+        problems.push(`Foreign key ${name || "(unnamed)"} has an unsupported action: ${action}.`);
+        break;
+      }
+    }
+    const seenLocal = new Set<string>();
+    for (const [index, column] of fk.columns.entries()) {
+      const localColumn = column.trim();
+      if (!localColumn) {
+        problems.push(`Foreign key ${name || "(unnamed)"} has an empty local column.`);
+        continue;
+      }
+      if (seenLocal.has(localColumn.toLowerCase())) {
+        problems.push(`Foreign key ${name || "(unnamed)"} repeats column ${localColumn}.`);
+      }
+      seenLocal.add(localColumn.toLowerCase());
+      const tableColumn = design.columns.find((item) => sameName(item.name, localColumn));
+      if (!tableColumn) {
+        problems.push(`Foreign key ${name || "(unnamed)"} column ${localColumn} is not in the table.`);
+        continue;
+      }
+      if (
+        (fk.onDelete?.trim().toUpperCase() === "SET NULL" ||
+          fk.onUpdate?.trim().toUpperCase() === "SET NULL") &&
+        !tableColumn.nullable
+      ) {
+        problems.push(`Foreign key ${name || "(unnamed)"} uses SET NULL on NOT NULL column ${localColumn}.`);
+      }
+      if (!fk.refColumns[index]?.trim()) {
+        problems.push(`Foreign key ${name || "(unnamed)"} needs a referenced column for ${localColumn}.`);
+      }
+    }
+  }
+  return problems;
+}
+
+interface ForeignKeyRowProps {
+  connectionId: string;
+  database: string;
+  schema: string;
+  mysql: boolean;
+  readOnly: boolean;
+  designName: string;
+  isCreate: boolean;
+  columns: ColumnDesign[];
+  fk: ForeignKeyDesign;
+  problem: string | null;
+  onChange: (fk: ForeignKeyDesign) => void;
+  onRemove: () => void;
+}
+
+function ForeignKeyRow({
+  connectionId,
+  database,
+  schema,
+  mysql,
+  readOnly,
+  designName,
+  isCreate,
+  columns,
+  fk,
+  problem,
+  onChange,
+  onRemove,
+}: ForeignKeyRowProps) {
+  const [loaded, setLoaded] = useState<{
+    key: string;
+    columns: string[];
+    error: string | null;
+    loading: boolean;
+  } | null>(null);
+  const refSchema = mysql ? schema : fk.refSchema?.trim() || schema;
+  const refTable = fk.refTable.trim();
+  const refKey = `${refSchema}\u0000${refTable.toLowerCase()}`;
+  const activeLoad = loaded?.key === refKey ? loaded : null;
+  const selectable = activeLoad
+    ? activeLoad.columns
+    : fk.refColumns.filter((column) => column.trim());
+  const options = [...new Set(selectable)];
+
+  const loadColumns = async () => {
+    if (!refTable) {
+      setLoaded({
+        key: refKey,
+        columns: [],
+        error: "Enter a referenced table first.",
+        loading: false,
+      });
+      return;
+    }
+    const self =
+      isCreate &&
+      sameName(refTable, designName) &&
+      sameName(refSchema, schema);
+    if (self) {
+      const names = columns.map((column) => column.name).filter(Boolean);
+      setLoaded({
+        key: refKey,
+        columns: names,
+        error: names.length === 0 ? "The table has no columns." : null,
+        loading: false,
+      });
+      return;
+    }
+    setLoaded({ key: refKey, columns: [], error: null, loading: true });
+    try {
+      const result = await getTableSchema(
+        connectionId,
+        database,
+        refSchema,
+        refTable,
+      );
+      setLoaded({
+        key: refKey,
+        columns: result.columns.map((column) => column.name),
+        error: null,
+        loading: false,
+      });
+    } catch (caught) {
+      setLoaded({
+        key: refKey,
+        columns: [],
+        error: toIpcError(caught).message,
+        loading: false,
+      });
+    }
+  };
+
+  const changeRef = (patch: Partial<ForeignKeyDesign>) => {
+    setLoaded(null);
+    onChange({
+      ...fk,
+      ...patch,
+      refColumns: fk.columns.map(() => ""),
+    });
+  };
+
+  const setPair = (index: number, patch: { local?: string; ref?: string }) =>
+    onChange({
+      ...fk,
+      columns: fk.columns.map((column, at) =>
+        at === index ? patch.local ?? column : column,
+      ),
+      refColumns: fk.refColumns.map((column, at) =>
+        at === index ? patch.ref ?? column : column,
+      ),
+    });
+
+  return (
+    <div className="fk-editor-row">
+      <div className="fk-editor-head">
+        <input
+          className="input input-sm mono"
+          value={fk.name}
+          onChange={(event) => onChange({ ...fk, name: event.target.value })}
+          placeholder="foreign key name"
+          aria-label="Foreign key name"
+          spellCheck={false}
+          disabled={readOnly}
+        />
+        <span className="spacer" />
+        <button
+          type="button"
+          className="icon-button icon-button-xs"
+          aria-label={`Remove foreign key ${fk.name}`}
+          title="Remove foreign key"
+          onClick={onRemove}
+          disabled={readOnly}
+        >
+          <Trash size={12} />
+        </button>
+      </div>
+
+      <div className="fk-pairs">
+        <div className="fk-pair fk-pair-head">
+          <span>Local column</span>
+          <span>Referenced column</span>
+          <span />
+        </div>
+        {fk.columns.map((column, index) => (
+          <div key={index} className="fk-pair">
+            <select
+              className="input input-sm"
+              value={column}
+              onChange={(event) => setPair(index, { local: event.target.value })}
+              aria-label={`Foreign key ${fk.name} local column ${index + 1}`}
+              disabled={readOnly}
+            >
+              <option value="">Select column…</option>
+              {!columns.some((item) => item.name === column) && column ? (
+                <option value={column}>{column} (missing)</option>
+              ) : null}
+              {columns.map((item) => (
+                <option key={item.name} value={item.name}>
+                  {item.name}
+                </option>
+              ))}
+            </select>
+            <select
+              className="input input-sm"
+              value={fk.refColumns[index] ?? ""}
+              onChange={(event) => setPair(index, { ref: event.target.value })}
+              aria-label={`Foreign key ${fk.name} referenced column ${index + 1}`}
+              disabled={readOnly}
+            >
+              <option value="">Select column…</option>
+              {fk.refColumns[index] &&
+              !options.includes(fk.refColumns[index]) ? (
+                <option value={fk.refColumns[index]}>
+                  {fk.refColumns[index]}
+                </option>
+              ) : null}
+              {options.map((name) => (
+                <option key={name} value={name}>
+                  {name}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              className="icon-button icon-button-xs"
+              aria-label={`Remove column pair ${index + 1}`}
+              onClick={() =>
+                onChange({
+                  ...fk,
+                  columns: fk.columns.filter((_, at) => at !== index),
+                  refColumns: fk.refColumns.filter((_, at) => at !== index),
+                })
+              }
+              disabled={readOnly || fk.columns.length === 1}
+            >
+              <Trash size={11} />
+            </button>
+          </div>
+        ))}
+        <button
+          type="button"
+          className="btn btn-sm"
+          onClick={() =>
+            onChange({
+              ...fk,
+              columns: [...fk.columns, columns[0]?.name ?? ""],
+              refColumns: [...fk.refColumns, ""],
+            })
+          }
+          disabled={readOnly}
+        >
+          <Plus size={11} /> Add pair
+        </button>
+      </div>
+
+      <div className="fk-ref-row">
+        <label className="field">
+          <span className="field-label">Referenced schema</span>
+          <input
+            className="input input-sm mono"
+            value={refSchema}
+            onChange={(event) =>
+              changeRef({ refSchema: event.target.value || null })
+            }
+            disabled={readOnly || mysql}
+            spellCheck={false}
+          />
+        </label>
+        <label className="field">
+          <span className="field-label">Referenced table</span>
+          <input
+            className="input input-sm mono"
+            value={fk.refTable}
+            onChange={(event) => changeRef({ refTable: event.target.value })}
+            placeholder={designName}
+            spellCheck={false}
+            disabled={readOnly}
+          />
+        </label>
+        <button
+          type="button"
+          className="btn btn-sm"
+          onClick={() => void loadColumns()}
+          disabled={readOnly || activeLoad?.loading}
+        >
+          {activeLoad?.loading ? (
+            <LoaderCircle size={12} className="spin" />
+          ) : (
+            <RefreshCw size={12} />
+          )}
+          Load columns
+        </button>
+      </div>
+      {activeLoad?.error ? (
+        <span className="field-error">{activeLoad.error}</span>
+      ) : null}
+
+      <div className="fk-actions-row">
+        <label className="field">
+          <span className="field-label">ON DELETE</span>
+          <select
+            className="input input-sm"
+            value={fk.onDelete ?? "NO ACTION"}
+            onChange={(event) => onChange({ ...fk, onDelete: event.target.value })}
+            disabled={readOnly}
+          >
+            {FK_ACTIONS.map((action) => (
+              <option key={action} value={action}>
+                {action}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="field">
+          <span className="field-label">ON UPDATE</span>
+          <select
+            className="input input-sm"
+            value={fk.onUpdate ?? "NO ACTION"}
+            onChange={(event) => onChange({ ...fk, onUpdate: event.target.value })}
+            disabled={readOnly}
+          >
+            {FK_ACTIONS.map((action) => (
+              <option key={action} value={action}>
+                {action}
+              </option>
+            ))}
+          </select>
+        </label>
+      </div>
+      {problem ? <span className="field-error">{problem}</span> : null}
+    </div>
+  );
 }
 
 export function DesignerTab({ tab }: { tab: DesignerDocTab }) {
@@ -170,6 +554,58 @@ export function DesignerTab({ tab }: { tab: DesignerDocTab }) {
   const mysql = dialect === "mysql" || dialect === "mariadb";
   const readOnly = profile?.readOnly ?? false;
   const isCreate = design?.originalName === null;
+  const fkIssues = design
+    ? foreignKeyProblems(design, dialect, tab.schema)
+    : [];
+
+  const addForeignKey = () => {
+    patch((current) => {
+      const firstColumn = current.columns[0]?.name ?? "";
+      const base = `${current.name}_${firstColumn || "id"}_fkey`.replace(
+        /\s+/g,
+        "_",
+      );
+      const names = new Set(
+        current.foreignKeys.map((fk) => fk.name.toLowerCase()),
+      );
+      let name = base;
+      let suffix = 2;
+      while (names.has(name.toLowerCase())) {
+        name = `${base}${suffix}`;
+        suffix += 1;
+      }
+      return {
+        ...current,
+        foreignKeys: [
+          ...current.foreignKeys,
+          {
+            name,
+            originalName: null,
+            columns: [firstColumn],
+            refSchema: mysql ? tab.schema : null,
+            refTable: "",
+            refColumns: [""],
+            onDelete: "NO ACTION",
+            onUpdate: "NO ACTION",
+          },
+        ],
+      };
+    });
+  };
+
+  const updateForeignKey = (index: number, next: ForeignKeyDesign) =>
+    patch((current) => ({
+      ...current,
+      foreignKeys: current.foreignKeys.map((fk, at) =>
+        at === index ? next : fk,
+      ),
+    }));
+
+  const removeForeignKey = (index: number) =>
+    patch((current) => ({
+      ...current,
+      foreignKeys: current.foreignKeys.filter((_, at) => at !== index),
+    }));
 
   const patch = (updater: (current: TableDesign) => TableDesign) => {
     setDesign((current) => (current ? updater(current) : current));
@@ -295,6 +731,8 @@ export function DesignerTab({ tab }: { tab: DesignerDocTab }) {
       if (!index.name.trim()) return "Every index needs a name.";
       if (index.columns.length === 0) return `Index “${index.name}” has no columns.`;
     }
+    const foreignKeyIssue = foreignKeyProblems(design, dialect, tab.schema)[0];
+    if (foreignKeyIssue) return foreignKeyIssue;
     return null;
   };
 
@@ -447,7 +885,8 @@ export function DesignerTab({ tab }: { tab: DesignerDocTab }) {
           type="button"
           className="btn btn-sm"
           onClick={() => void runPreview()}
-          disabled={previewing || applying}
+          disabled={previewing || applying || fkIssues.length > 0}
+          title={fkIssues[0] ?? undefined}
         >
           {previewing ? <LoaderCircle size={13} className="spin" /> : <Sparkles size={13} />}
           Preview SQL
@@ -456,8 +895,14 @@ export function DesignerTab({ tab }: { tab: DesignerDocTab }) {
           type="button"
           className="btn btn-sm btn-primary"
           onClick={() => void prepareApply()}
-          disabled={applying || previewing || readOnly || !dirty}
-          title={readOnly ? "This profile is read-only" : undefined}
+          disabled={
+            applying || previewing || readOnly || !dirty || fkIssues.length > 0
+          }
+          title={
+            readOnly
+              ? "This profile is read-only"
+              : (fkIssues[0] ?? undefined)
+          }
         >
           {applying ? <LoaderCircle size={13} className="spin" /> : <Save size={13} />}
           Apply DDL
@@ -807,30 +1252,54 @@ export function DesignerTab({ tab }: { tab: DesignerDocTab }) {
             </div>
           </section>
 
-          {schema && !isCreate ? (
-            <section className="designer-section">
-              <div className="designer-section-head">
-                <h3>Foreign keys</h3>
-                <span className="muted">Read-only in this MVP</span>
+          <section className="designer-section">
+            <div className="designer-section-head">
+              <h3>Foreign keys</h3>
+              <span className="muted">{design.foreignKeys.length}</span>
+              <span className="spacer" />
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={addForeignKey}
+                disabled={readOnly}
+              >
+                <Plus size={12} /> Add foreign key
+              </button>
+            </div>
+            {design.foreignKeys.length === 0 ? (
+              <p className="designer-empty">No foreign keys on this table.</p>
+            ) : (
+              <div className="fk-editor-list">
+                {design.foreignKeys.map((fk, index) => (
+                  <ForeignKeyRow
+                    key={index}
+                    connectionId={tab.connectionId}
+                    database={tab.database}
+                    schema={tab.schema}
+                    mysql={mysql}
+                    readOnly={readOnly}
+                    designName={design.name}
+                    isCreate={isCreate}
+                    columns={design.columns}
+                    fk={fk}
+                    problem={fkIssues[index] ?? null}
+                    onChange={(next) => updateForeignKey(index, next)}
+                    onRemove={() => removeForeignKey(index)}
+                  />
+                ))}
               </div>
-              {schema.foreignKeys.length === 0 ? (
-                <p className="designer-empty">No foreign keys on this table.</p>
-              ) : (
-                <ul className="fk-list">
-                  {schema.foreignKeys.map((fk) => (
-                    <li key={fk.name}>
-                      <KeyRound size={12} aria-hidden="true" />
-                      <span className="mono">{fk.name}</span>
-                      <span className="muted">
-                        {fk.columns.join(", ")} → {fk.refTable}({fk.refColumns.join(", ")})
-                      </span>
-                      {fk.onDelete ? <span className="mini-badge">ON DELETE {fk.onDelete}</span> : null}
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </section>
-          ) : null}
+            )}
+            {fkIssues.length > 0 ? (
+              <ul className="notice-list">
+                {fkIssues.map((issue, index) => (
+                  <li key={index}>
+                    <KeyRound size={12} aria-hidden="true" />
+                    <span>{issue}</span>
+                  </li>
+                ))}
+              </ul>
+            ) : null}
+          </section>
         </div>
 
         <aside className="designer-preview" aria-label="SQL preview">

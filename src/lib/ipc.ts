@@ -223,10 +223,32 @@ export interface IndexInfo {
 export interface ForeignKeyInfo {
   name: string;
   columns: string[];
+  refSchema: string;
   refTable: string;
   refColumns: string[];
   onDelete: string | null;
   onUpdate: string | null;
+}
+
+export interface SavedQuery {
+  id: string;
+  connectionId: string | null; // null = shared query
+  name: string;
+  sql: string;
+  database: string | null;
+  schema: string | null;
+  dialect: Dialect | null; // null = any SQL
+  updatedAt: string; // ISO-8601
+}
+
+export interface SavedQueryInput {
+  id?: string | null; // set = update
+  connectionId?: string | null;
+  name: string;
+  sql: string;
+  database?: string | null;
+  schema?: string | null;
+  dialect?: Dialect | null;
 }
 
 export interface ColumnDesign {
@@ -246,11 +268,23 @@ export interface IndexDesign {
   unique: boolean;
 }
 
+export interface ForeignKeyDesign {
+  name: string;
+  originalName: string | null;
+  columns: string[];
+  refSchema: string | null; // current schema when null
+  refTable: string;
+  refColumns: string[];
+  onDelete: string | null; // default NO ACTION
+  onUpdate: string | null;
+}
+
 export interface TableDesign {
   name: string;
   originalName: string | null; // null = create, set = alter
   columns: ColumnDesign[];
   indexes: IndexDesign[];
+  foreignKeys: ForeignKeyDesign[];
   comment: string | null;
   engine: string | null; // MySQL only
   charset: string | null; // MySQL only
@@ -1067,4 +1101,52 @@ export function terminalResize(sessionId: string, cols: number, rows: number): P
 
 export function terminalClose(sessionId: string): Promise<void> {
   return call<void>("terminal_close", { sessionId });
+}
+
+export function listSavedQueries(): Promise<SavedQuery[]> {
+  return call<SavedQuery[]>("list_saved_queries", {});
+}
+
+export function saveSavedQuery(query: SavedQueryInput): Promise<SavedQuery> {
+  return call<SavedQuery>("save_saved_query", { query });
+}
+
+export function deleteSavedQuery(id: string): Promise<void> {
+  return call<void>("delete_saved_query", { id });
+}
+
+export function previewRenameObject(
+  id: string,
+  database: string,
+  schema: string,
+  objectKind: string,
+  name: string,
+  newName: string,
+): Promise<DdlPreview> {
+  return call<DdlPreview>("preview_rename_object", {
+    id,
+    database,
+    schema,
+    objectKind,
+    name,
+    newName,
+  });
+}
+
+export function applyRenameObject(
+  id: string,
+  database: string,
+  schema: string,
+  objectKind: string,
+  name: string,
+  newName: string,
+): Promise<DdlPreview> {
+  return call<DdlPreview>("apply_rename_object", {
+    id,
+    database,
+    schema,
+    objectKind,
+    name,
+    newName,
+  });
 }

@@ -167,11 +167,13 @@ pub async fn get_table_schema(
             }
 
             let fk_rows = sqlx::query(
-                "SELECT k.constraint_name AS constraint_name, \
-                        k.column_name AS column_name, \
-                        k.referenced_table_name AS referenced_table_name, \
-                        k.referenced_column_name AS referenced_column_name, \
-                        rc.delete_rule AS delete_rule, rc.update_rule AS update_rule \
+                "SELECT CAST(k.constraint_name AS CHAR) AS constraint_name, \
+                        CAST(k.column_name AS CHAR) AS column_name, \
+                        CAST(k.referenced_table_schema AS CHAR) AS ref_schema, \
+                        CAST(k.referenced_table_name AS CHAR) AS referenced_table_name, \
+                        CAST(k.referenced_column_name AS CHAR) AS referenced_column_name, \
+                        CAST(rc.delete_rule AS CHAR) AS delete_rule, \
+                        CAST(rc.update_rule AS CHAR) AS update_rule \
                  FROM information_schema.key_column_usage k \
                  JOIN information_schema.referential_constraints rc \
                    ON rc.constraint_schema = k.constraint_schema \
@@ -190,6 +192,9 @@ pub async fn get_table_schema(
                 let entry = fk_map.entry(name.clone()).or_insert(ForeignKeyInfo {
                     name,
                     columns: vec![],
+                    ref_schema: r
+                        .try_get::<String, _>("ref_schema")
+                        .unwrap_or_else(|_| database.to_string()),
                     ref_table: r.try_get("referenced_table_name").unwrap_or_default(),
                     ref_columns: vec![],
                     on_delete: r.try_get("delete_rule").ok(),
@@ -325,7 +330,8 @@ pub async fn get_table_schema(
             }
 
             let fk_rows = sqlx::query(
-                "SELECT con.conname, att.attname AS col, rt.relname AS ref_table, \
+                "SELECT con.conname, att.attname AS col, rn.nspname AS ref_schema, \
+                        rt.relname AS ref_table, \
                         ratt.attname AS ref_col, con.confdeltype, con.confupdtype \
                  FROM pg_constraint con \
                  JOIN pg_class t ON t.oid = con.conrelid \
@@ -335,6 +341,7 @@ pub async fn get_table_schema(
                  JOIN unnest(con.confkey) WITH ORDINALITY AS fk(attnum, ord2) ON fk.ord2 = k.ord \
                  JOIN pg_attribute ratt ON ratt.attrelid = con.confrelid AND ratt.attnum = fk.attnum \
                  JOIN pg_class rt ON rt.oid = con.confrelid \
+                 JOIN pg_namespace rn ON rn.oid = rt.relnamespace \
                  WHERE con.contype = 'f' AND n.nspname = $1 AND t.relname = $2 \
                  ORDER BY con.conname, k.ord",
             )
@@ -350,6 +357,7 @@ pub async fn get_table_schema(
                 let entry = fk_map.entry(name.clone()).or_insert(ForeignKeyInfo {
                     name,
                     columns: vec![],
+                    ref_schema: r.try_get("ref_schema").unwrap_or_default(),
                     ref_table: r.try_get("ref_table").unwrap_or_default(),
                     ref_columns: vec![],
                     on_delete: Some(fk_action(&del)),

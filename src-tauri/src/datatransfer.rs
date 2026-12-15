@@ -48,6 +48,7 @@ fn design_from(source: &TableSchema, target: &str, dialect: Dialect) -> TableDes
             })
             .collect(),
         indexes: vec![],
+        foreign_keys: vec![],
         comment: source.comment.clone(),
         engine: if family(dialect) == "mysql" {
             Some("InnoDB".to_string())

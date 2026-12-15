@@ -46,12 +46,18 @@ as open work, not claimed.
 - TLS client keys must be unencrypted PEM; no passphrase is stored.
 - Query parameters render typed values through the one escaper; there is no raw
   SQL escape hatch.
-- No form view for tables, pivot or chart; **Edit row** opens a form for a
+- No separate form view, pivot or chart; **Edit row** opens a form for a
   table-data row (staged, then Apply) or a single-table, join-free query result
   (with a primary key).
+- Saved queries live in `queries.json` per connection or shared; the old Snippets
+  panel is gone and its localStorage entries migrate once to shared queries.
+- Rename covers tables on all SQL engines and PostgreSQL databases; views, schemas
+  and MySQL/MariaDB databases are refused. Query SQL and database URIs are not
+  rewritten.
+- Table designer edits columns, indexes and foreign keys; backup, compare and data
+  transfer still do not recreate foreign keys.
 - PostgreSQL browsers every accessible database: `connection → database → schema
   → objects`, with a lazy pool per database and `search_path` set per execution.
-- Table designer alters columns/indexes only; FKs are shown, not edited.
 - Import of CSV/JSON creates a table only with text/inferred numeric columns.
 - Terminal is a local PTY, not a remote shell.
 

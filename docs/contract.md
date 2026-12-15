@@ -206,10 +206,32 @@ export interface IndexInfo {
 export interface ForeignKeyInfo {
   name: string;
   columns: string[];
+  refSchema: string;
   refTable: string;
   refColumns: string[];
   onDelete: string | null;
   onUpdate: string | null;
+}
+
+export interface SavedQuery {
+  id: string;
+  connectionId: string | null; // null = shared query
+  name: string;
+  sql: string;
+  database: string | null;
+  schema: string | null;
+  dialect: Dialect | null; // null = any SQL
+  updatedAt: string; // ISO-8601
+}
+
+export interface SavedQueryInput {
+  id?: string | null; // set = update
+  connectionId?: string | null;
+  name: string;
+  sql: string;
+  database?: string | null;
+  schema?: string | null;
+  dialect?: Dialect | null;
 }
 
 export interface ColumnDesign {
@@ -230,14 +252,26 @@ export interface IndexDesign {
   unique: boolean;
 }
 
+export interface ForeignKeyDesign {
+  name: string;
+  originalName: string | null;
+  columns: string[];
+  refSchema: string | null; // current schema when null
+  refTable: string;
+  refColumns: string[];
+  onDelete: string | null; // default NO ACTION
+  onUpdate: string | null;
+}
+
 export interface TableDesign {
   name: string;
-  originalName: string | null;  // null = create, set = alter
+  originalName: string | null; // null = create, set = alter
   columns: ColumnDesign[];
   indexes: IndexDesign[];
+  foreignKeys: ForeignKeyDesign[];
   comment: string | null;
-  engine: string | null;        // MySQL only
-  charset: string | null;       // MySQL only
+  engine: string | null; // MySQL only
+  charset: string | null; // MySQL only
 }
 
 export interface DdlPreview {
@@ -450,6 +484,39 @@ allowed. A MySQL `db.table` and a PostgreSQL `schema.table` are accepted; three
 parts are refused. `columns` is `null` for `*` and the source columns in
 select-list order otherwise. PK, view and read-only checks belong to the caller
 and are not part of this command.
+
+### Saved queries and rename
+
+| Command | Args | Returns |
+|---|---|---|
+| `list_saved_queries` | — | `SavedQuery[]` |
+| `save_saved_query` | `query: SavedQueryInput` | `SavedQuery` |
+| `delete_saved_query` | `id` | `()` |
+| `preview_rename_object` | `id, database, schema, objectKind, name, newName` | `DdlPreview` |
+| `apply_rename_object` | `id, database, schema, objectKind, name, newName` | `DdlPreview` |
+
+`save_saved_query` trims the name and requires it non-empty and unique
+case-insensitively within its scope (the same connection, or shared), excluding the
+query being updated. `connectionId` must name an existing profile. An update keeps
+the id and sets `updatedAt` to now; no secret is stored. Queries come back sorted
+by name case-insensitively. `list_saved_queries` returns every query; deleting a
+connection removes its queries.
+
+`preview_rename_object` is pure SQL plus profile warnings; `apply_rename_object`
+refuses a read-only profile, runs on the target table's pool or, for a PostgreSQL
+database, on another maintenance database after closing the old database's pool, and
+updates a profile whose `database` is the old name. A connection string that names
+the old database is warned about, not rewritten. Tables rename on MySQL/MariaDB and
+PostgreSQL; databases rename on PostgreSQL only; other kinds and MySQL/MariaDB
+database rename are refused with `validation`.
+
+In `TableDesign`, foreign keys are compared by name. A new table creates its foreign
+keys inline. For an existing table, removed or changed foreign keys, and unchanged
+foreign keys whose local columns are renamed, type-changed or removed, are dropped
+before column changes; new or re-added ones are added after column and index
+changes. `SET NULL` requires nullable local columns. Referenced tables and columns
+are validated with `get_table_schema`, except a self-reference to a new table uses
+the design's columns. `ForeignKeyInfo.refSchema` is the same database on MySQL.
 
 ### TLS client certificates
 

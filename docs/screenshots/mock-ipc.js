@@ -483,6 +483,29 @@
     };
   }
 
+  const savedQueries = [
+    {
+      id: "sq_top_customers",
+      connectionId: "pg-prod",
+      name: "Top customers",
+      sql: "select country, sum(net_revenue) as net_revenue from analytics.daily_revenue group by country order by net_revenue desc",
+      database: "appdb",
+      schema: "analytics",
+      dialect: null,
+      updatedAt: createdAt,
+    },
+    {
+      id: "sq_active_sessions",
+      connectionId: null,
+      name: "Active sessions",
+      sql: "select pid, state, query from pg_stat_activity where state = 'active'",
+      database: null,
+      schema: null,
+      dialect: "postgres",
+      updatedAt: createdAt,
+    },
+  ];
+
   function route(command, args = {}) {
     switch (command) {
       case "app_info":
@@ -619,6 +642,33 @@
           { name: "path_1", keys: { path: 1 }, unique: false },
           { name: "created_at_-1", keys: { created_at: -1 }, unique: false },
         ];
+
+      case "list_saved_queries":
+        return savedQueries;
+
+      case "save_saved_query": {
+        const query = args.query ?? {};
+        return {
+          ...query,
+          id: query.id ?? "sq_mock",
+          updatedAt: createdAt,
+        };
+      }
+
+      case "delete_saved_query":
+        return null;
+
+      case "preview_rename_object":
+      case "apply_rename_object": {
+        const name = String(args.name ?? "");
+        const next = String(args.newName ?? "");
+        const schema = String(args.schema ?? "public");
+        const statement =
+          args.objectKind === "database"
+            ? `ALTER DATABASE "${name}" RENAME TO "${next}"`
+            : `ALTER TABLE "${schema}"."${name}" RENAME TO "${next}"`;
+        return { statements: [statement], warnings: [] };
+      }
 
       case "list_jobs":
       case "list_job_runs":

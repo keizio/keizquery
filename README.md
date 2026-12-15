@@ -54,7 +54,8 @@ MariaDB and MongoDB keep the familiar one-level `database → objects` tree.
 
 The SQL editor is CodeMirror 6 with dialect-aware keywords, schema autocomplete and
 multiple statements. Run all, run only the selection, explain, cancel, terminate
-the server session, save history and snippets. Results decode into typed cells
+the server session, save history, and save named queries into the tree. Results
+decode into typed cells
 rather than strings, so decimals stay exact and `NULL` never becomes an empty
 string.
 
@@ -84,6 +85,24 @@ and binary values are read-only. A query result saves only the fields you change
 keyed by the primary key, and updates that row in place. A table-data form stages
 only the changed fields, and **Apply** writes them; both are disabled with a reason
 for views, tables without a primary key and read-only profiles.
+
+### Saved queries, rename and foreign keys
+
+- Each connection has a **Queries** group in the tree, and **Shared queries** lives
+  at the root. They come from `queries.json` beside your connections, so they
+  survive a fresh WebView and can be opened on another machine. The old Snippets
+  panel is gone; its localStorage entries migrate once to shared queries. The
+  toolbar Save icon prompts for a name on a new query and saves a linked query
+  directly; right-click a query to rename, delete or copy it.
+- Right-click a table or PostgreSQL database → **Rename…** shows the exact SQL
+  before applying. MySQL/MariaDB databases, views and schemas are not renamed;
+  query SQL is not rewritten and the app tells you so. Open table, designer, ER and
+  query tabs update their database/schema/table names where they can.
+- The table designer now edits foreign keys: paired local and referenced columns,
+  **Load columns** from the referenced table, ON DELETE/UPDATE actions, and inline
+  `SET NULL` nullability checks. DDL drops changed or touched keys before changing
+  columns and adds them afterwards. Backup, compare and data transfer still do not
+  recreate foreign keys.
 
 ### Editable data grid
 
@@ -151,7 +170,9 @@ be created, renamed or dropped from the tree.
 | Row form editor | table row + single-table `SELECT` | table row + single-table `SELECT` | document JSON editor |
 | TLS certificates | CA + client cert | CA + client cert | URI `tls` only |
 | Typed data grid | ✓ staged edits | ✓ staged edits | document grid |
-| Table designer | ✓ | ✓ | index manager |
+| Table designer | columns, indexes, FKs | columns, indexes, FKs | index manager |
+| Saved queries | per connection + shared | per connection + shared | — |
+| Rename | tables | tables + databases | collections |
 | Import/export | CSV/JSON/SQL/XLSX/XML | CSV/JSON/SQL/XLSX/XML | JSON/CSV + mongosh scripts |
 | Compare | rows and schema | rows and schema | copy only |
 | Backup/restore | logical dump | schema-scoped dump | — |
@@ -384,7 +405,13 @@ These are real limits of 0.1.0, not a wish list:
   table-data row (staged, then Apply) or a single-table, join-free query result
   with a primary key.
 - No server monitor or visual explain tree.
-- The table designer edits columns and indexes; foreign-key editing is read-only.
+- Saved queries are in `queries.json`; history stays in localStorage. The former
+  Snippets localStorage entries migrate once to shared queries.
+- Rename handles tables on all SQL engines and PostgreSQL databases. Views, schemas
+  and MySQL/MariaDB databases are not renamed; query SQL and database URIs are not
+  rewritten.
+- Backup, schema compare and data transfer still do not recreate foreign keys;
+  checks and triggers are not edited in the designer.
 - PostgreSQL backup/restore, schema compare and ER are schema-scoped. A whole
   database dump across every schema is not implemented.
 - Logical dumps exclude views, routines, triggers, extensions and ownership.

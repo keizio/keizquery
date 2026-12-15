@@ -379,10 +379,45 @@ pub struct IndexInfo {
 pub struct ForeignKeyInfo {
     pub name: String,
     pub columns: Vec<String>,
+    pub ref_schema: String,
     pub ref_table: String,
     pub ref_columns: Vec<String>,
     pub on_delete: Option<String>,
     pub on_update: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedQuery {
+    pub id: String,
+    #[serde(default)]
+    pub connection_id: Option<String>,
+    pub name: String,
+    pub sql: String,
+    #[serde(default)]
+    pub database: Option<String>,
+    #[serde(default)]
+    pub schema: Option<String>,
+    #[serde(default)]
+    pub dialect: Option<Dialect>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedQueryInput {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub connection_id: Option<String>,
+    pub name: String,
+    pub sql: String,
+    #[serde(default)]
+    pub database: Option<String>,
+    #[serde(default)]
+    pub schema: Option<String>,
+    #[serde(default)]
+    pub dialect: Option<Dialect>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -426,6 +461,23 @@ pub struct IndexDesign {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ForeignKeyDesign {
+    pub name: String,
+    #[serde(default)]
+    pub original_name: Option<String>,
+    pub columns: Vec<String>,
+    #[serde(default)]
+    pub ref_schema: Option<String>,
+    pub ref_table: String,
+    pub ref_columns: Vec<String>,
+    #[serde(default)]
+    pub on_delete: Option<String>,
+    #[serde(default)]
+    pub on_update: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TableDesign {
     pub name: String,
     #[serde(default)]
@@ -433,6 +485,8 @@ pub struct TableDesign {
     pub columns: Vec<ColumnDesign>,
     #[serde(default)]
     pub indexes: Vec<IndexDesign>,
+    #[serde(default)]
+    pub foreign_keys: Vec<ForeignKeyDesign>,
     #[serde(default)]
     pub comment: Option<String>,
     #[serde(default)]

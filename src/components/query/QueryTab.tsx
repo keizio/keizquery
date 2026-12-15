@@ -3,18 +3,15 @@ import {
   Clock,
   Copy,
   Download,
-  FileCode,
   History,
   Info,
   ListTree,
   LoaderCircle,
   Play,
-  Plus,
   Save,
   SlidersHorizontal,
   Square,
   Table2,
-  Trash,
   WandSparkles,
   X,
 } from "lucide-react";
@@ -34,6 +31,7 @@ import {
   type QueryParameters,
   type QueryParams,
   type QueryResult,
+  type SavedQuery,
   type TableSchema,
 } from "../../lib/ipc";
 import { copyText } from "../../lib/clipboard";
@@ -42,17 +40,12 @@ import { buildEditRowTarget, type EditRowTarget } from "../../lib/edit-row";
 import { formatCount, formatDuration, formatTime, truncate } from "../../lib/format";
 import {
   loadHistory,
-  loadSnippets,
   newId,
-  persistSnippets,
   pushHistory,
   type HistoryEntry,
-  type Snippet,
 } from "../../lib/storage";
 import { useApp, type QueryDocTab } from "../../state/app";
 import { useToast } from "../ui/Toast";
-import { Dialog } from "../ui/Dialog";
-import { ConfirmDialog } from "../ui/ConfirmDialog";
 import { EmptyState, ErrorState, Spinner } from "../ui/Feedback";
 import { ResultGrid } from "./ResultGrid";
 import { PlanView } from "./PlanView";
@@ -61,6 +54,7 @@ import { parseExplain, type ParsedPlan } from "../../lib/explain";
 import { SqlEditor, type SqlEditorHandle } from "./SqlEditor";
 import { ParameterDialog, type ParamValues } from "./ParameterDialog";
 import { EditRowDialog } from "./EditRowDialog";
+import { NameDialog } from "../ui/NameDialog";
 import { ExportDialog } from "../transfer/ExportDialog";
 
 const schemaCache = new Map<string, Promise<TableSchema>>();
@@ -141,6 +135,8 @@ export function QueryTab({ tab }: { tab: QueryDocTab }) {
     updateTab,
     loadNamespace,
     activeTabId,
+    saveSavedQuery,
+    savedQueries,
   } = useApp();
   const { notify } = useToast();
   const profile = profiles.find((item) => item.id === tab.connectionId);
@@ -179,13 +175,14 @@ export function QueryTab({ tab }: { tab: QueryDocTab }) {
     Record<number, Record<number, Record<number, Cell>>>
   >({});
   const [plan, setPlan] = useState<ParsedPlan | null>(null);
-  const [panel, setPanel] = useState<"history" | "snippets" | "builder" | null>(null);
+  const [panel, setPanel] = useState<"history" | "builder" | null>(null);
   const [history, setHistory] = useState<HistoryEntry[]>(() => loadHistory());
-  const [snippets, setSnippets] = useState<Snippet[]>(() => loadSnippets());
   const [historyFilter, setHistoryFilter] = useState("");
-  const [saveSnippet, setSaveSnippet] = useState(false);
-  const [snippetName, setSnippetName] = useState("");
-  const [deleteSnippet, setDeleteSnippet] = useState<Snippet | null>(null);
+  const [saveQueryDialog, setSaveQueryDialog] = useState<{
+    sql: string;
+    saving: boolean;
+    error: IpcError | null;
+  } | null>(null);
   const [exportOpen, setExportOpen] = useState(false);
   const [editorHeight, setEditorHeight] = useState(280);
   const [schema, setSchema] = useState<Record<string, string[]>>({});
@@ -212,7 +209,6 @@ export function QueryTab({ tab }: { tab: QueryDocTab }) {
 
   useEffect(() => {
     if (panel === "history") setHistory(loadHistory());
-    if (panel === "snippets") setSnippets(loadSnippets());
   }, [panel]);
 
   useEffect(() => {
@@ -630,30 +626,71 @@ export function QueryTab({ tab }: { tab: QueryDocTab }) {
     }
   };
 
-  const saveCurrentSnippet = () => {
-    const name = snippetName.trim();
-    if (!name) return;
-    const snippet: Snippet = {
-      id: newId("snip"),
-      name,
-      sql: sqlText,
-      dialect: profile?.dialect ?? "any",
-      createdAt: Date.now(),
-    };
-    const next = [snippet, ...snippets].slice(0, 200);
-    setSnippets(next);
-    persistSnippets(next);
-    setSaveSnippet(false);
-    setSnippetName("");
-    notify(`Saved snippet “${name}”.`, "success");
+  const saveLinkedQuery = async (existing: SavedQuery, sql: string) => {
+    try {
+      await saveSavedQuery({
+        id: existing.id,
+        connectionId: existing.connectionId,
+        name: existing.name,
+        sql,
+        database: existing.database,
+        schema: existing.schema,
+        dialect: existing.dialect,
+      });
+      updateTab(tab.id, (current) =>
+        current.kind === "query" ? { ...current, dirty: false } : current,
+      );
+      notify(`Saved query “${existing.name}”.`, "success");
+    } catch (caught) {
+      notify(toIpcError(caught).message, "error");
+    }
   };
 
-  const removeSnippet = (snippet: Snippet) => {
-    const next = snippets.filter((item) => item.id !== snippet.id);
-    setSnippets(next);
-    persistSnippets(next);
-    setDeleteSnippet(null);
-    notify("Snippet deleted.", "success");
+  const saveNewQuery = async (name: string) => {
+    const pending = saveQueryDialog;
+    if (!pending) return;
+    setSaveQueryDialog({ ...pending, saving: true, error: null });
+    try {
+      const saved = await saveSavedQuery({
+        connectionId: tab.connectionId,
+        name,
+        sql: pending.sql,
+        database: tab.database,
+        schema: tab.schema,
+        dialect: null,
+      });
+      updateTab(tab.id, (current) =>
+        current.kind === "query"
+          ? {
+              ...current,
+              title: saved.name,
+              savedQueryId: saved.id,
+              dirty: false,
+            }
+          : current,
+      );
+      setSaveQueryDialog(null);
+      notify(`Saved query “${saved.name}”.`, "success");
+    } catch (caught) {
+      setSaveQueryDialog({
+        ...pending,
+        saving: false,
+        error: toIpcError(caught),
+      });
+    }
+  };
+
+  const saveQuery = () => {
+    const sql = editorRef.current?.getAll() ?? sqlText;
+    if (!sql.trim()) return;
+    const linked = tab.savedQueryId
+      ? savedQueries.find((query) => query.id === tab.savedQueryId)
+      : null;
+    if (tab.savedQueryId && linked) {
+      void saveLinkedQuery(linked, sql);
+      return;
+    }
+    setSaveQueryDialog({ sql, saving: false, error: null });
   };
 
   const filteredHistory = useMemo(() => {
@@ -834,24 +871,13 @@ export function QueryTab({ tab }: { tab: QueryDocTab }) {
         </button>
         <button
           type="button"
-          className={clsx("icon-button", panel === "snippets" && "icon-button-active")}
-          aria-label="Saved snippets"
-          title="Saved snippets"
-          aria-pressed={panel === "snippets"}
-          onClick={() => setPanel(panel === "snippets" ? null : "snippets")}
-        >
-          <FileCode size={14} />
-        </button>
-        <button
-          type="button"
           className="icon-button"
-          aria-label="Save snippet"
-          title="Save snippet"
-          onClick={() => {
-            setSnippetName(truncate(sqlText.trim().split("\n")[0] || "Snippet", 48));
-            setSaveSnippet(true);
-          }}
-          disabled={!sqlText.trim()}
+          aria-label="Save query"
+          title="Save query"
+          onClick={saveQuery}
+          disabled={
+            !sqlText.trim() || (Boolean(tab.savedQueryId) && !tab.dirty)
+          }
         >
           <Save size={14} />
         </button>
@@ -1095,27 +1121,12 @@ export function QueryTab({ tab }: { tab: QueryDocTab }) {
               onClose={() => setPanel(null)}
             />
           </aside>
-        ) : panel ? (
-          <aside className="query-panel" aria-label={panel === "history" ? "Query history" : "Snippets"}>
+        ) : panel === "history" ? (
+          <aside className="query-panel" aria-label="Query history">
             <div className="pane-tabs">
-              <button
-                type="button"
-                role="tab"
-                aria-selected={panel === "history"}
-                className={clsx("pane-tab", panel === "history" && "pane-tab-active")}
-                onClick={() => setPanel("history")}
-              >
+              <span className="pane-tab pane-tab-active">
                 <History size={12} /> History
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={panel === "snippets"}
-                className={clsx("pane-tab", panel === "snippets" && "pane-tab-active")}
-                onClick={() => setPanel("snippets")}
-              >
-                <FileCode size={12} /> Snippets
-              </button>
+              </span>
               <span className="spacer" />
               <button
                 type="button"
@@ -1191,121 +1202,26 @@ export function QueryTab({ tab }: { tab: QueryDocTab }) {
                   )}
                 </div>
               </>
-            ) : (
-              <>
-                <div className="panel-filter">
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    onClick={() => {
-                      setSnippetName("");
-                      setSaveSnippet(true);
-                    }}
-                    disabled={!sqlText.trim()}
-                  >
-                    <Plus size={12} /> Save current SQL
-                  </button>
-                </div>
-                <div className="panel-scroll">
-                  {snippets.length === 0 ? (
-                    <EmptyState
-                      compact
-                      title="No snippets"
-                      message="Save a query you reuse; snippets stay in localStorage."
-                    />
-                  ) : (
-                    snippets.map((snippet) => (
-                      <div key={snippet.id} className="history-item">
-                        <div className="history-meta">
-                          <strong className="snippet-name">{snippet.name}</strong>
-                          <span className="history-time">{snippet.dialect}</span>
-                        </div>
-                        <pre className="history-sql">
-                          {truncate(snippet.sql.replace(/\s+/g, " "), 140)}
-                        </pre>
-                        <div className="history-meta history-stats">
-                          <span>{formatTime(snippet.createdAt)}</span>
-                          <span className="spacer" />
-                          <button
-                            type="button"
-                            className="link-button"
-                            onClick={() => loadSql(snippet.sql)}
-                          >
-                            Load
-                          </button>
-                          <button
-                            type="button"
-                            className="icon-button icon-button-xs"
-                            aria-label={`Copy ${snippet.name}`}
-                            onClick={() => void copySql(snippet.sql)}
-                          >
-                            <Copy size={11} />
-                          </button>
-                          <button
-                            type="button"
-                            className="icon-button icon-button-xs"
-                            aria-label={`Delete ${snippet.name}`}
-                            onClick={() => setDeleteSnippet(snippet)}
-                          >
-                            <Trash size={11} />
-                          </button>
-                        </div>
-                      </div>
-                    ))
-                  )}
-                </div>
-              </>
-            )}
+            ) : null}
           </aside>
         ) : null}
       </div>
 
-      {saveSnippet ? (
-        <Dialog
-          title="Save snippet"
-          subtitle="Stored in localStorage on this machine."
-          onClose={() => setSaveSnippet(false)}
-          width={420}
-          footer={
-            <>
-              <button type="button" className="btn" onClick={() => setSaveSnippet(false)}>
-                Cancel
-              </button>
-              <button
-                type="button"
-                className="btn btn-primary"
-                onClick={saveCurrentSnippet}
-                disabled={!snippetName.trim() || !sqlText.trim()}
-              >
-                Save snippet
-              </button>
-            </>
-          }
-        >
-          <label className="field">
-            <span className="field-label">Name</span>
-            <input
-              className="input"
-              value={snippetName}
-              onChange={(event) => setSnippetName(event.target.value)}
-              data-autofocus
-              onKeyDown={(event) => {
-                if (event.key === "Enter") saveCurrentSnippet();
-              }}
-            />
-          </label>
-          <pre className="mono snippet-preview">{truncate(sqlText, 400)}</pre>
-        </Dialog>
-      ) : null}
-
-      {deleteSnippet ? (
-        <ConfirmDialog
-          title={`Delete snippet “${deleteSnippet.name}”?`}
-          tone="danger"
-          confirmLabel="Delete snippet"
-          message="It is removed from local storage. The SQL in the editor stays."
-          onConfirm={() => removeSnippet(deleteSnippet)}
-          onClose={() => setDeleteSnippet(null)}
+      {saveQueryDialog ? (
+        <NameDialog
+          title="Save query"
+          subtitle="Shown under this connection's Queries in the tree."
+          initialName={truncate(
+            saveQueryDialog.sql.trim().split("\n")[0] || "Query",
+            48,
+          )}
+          submitLabel="Save query"
+          saving={saveQueryDialog.saving}
+          error={saveQueryDialog.error}
+          onSubmit={(name) => void saveNewQuery(name)}
+          onClose={() => {
+            if (!saveQueryDialog.saving) setSaveQueryDialog(null);
+          }}
         />
       ) : null}
 

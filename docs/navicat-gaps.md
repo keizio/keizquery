@@ -34,13 +34,13 @@ what the code and tests show, not a wish list.
 | 8 | Server monitor | Process list, kill session, variables, status | Nothing | S |
 | 9 | User and role management | Create users, grants, roles per engine | Shipped: list/create/drop plus database/table grant/revoke for MySQL and PostgreSQL. | M |
 | 10 | Visual query builder | Drag tables, tick columns, auto-join | Shipped: form-based SELECT builder (tables, columns, joins, filters, sort, limit). No drag canvas. | L |
-| 11 | Foreign-key editor | Edit FKs, checks, triggers in the designer | FKs shown read-only; PK changes warned | M |
+| 11 | Foreign-key editor | Edit FKs, checks, triggers in the designer | Shipped: FK add/change/remove in the designer with paired local/referenced columns, ON DELETE/UPDATE actions and referenced-column loading. Checks and triggers are not edited. | M |
 | 12 | Query cancellation | Cancel the statement on the server | Shipped: KILL QUERY / pg_cancel_backend, plus force terminate. | S |
 | 13 | Form / pivot / chart view | Browse one row as a form, pivot and chart results | Partial: **Edit row** form for table-data rows (staged) and single-table, join-free query results with a PK; no separate form view, pivot or chart. | M |
 | 14 | Excel / XML transfer | XLSX and XML import/export | Shipped: XLSX and XML import/export. | S |
 | 15 | Schema compare | Diff two schemas, generate migration SQL | Shipped: column/index/PK schema diff with SQL preview and transactional apply (same family). | M |
-| 16 | Saved queries in the tree | Named queries stored per connection | History and snippets in local storage only | S |
-| 17 | Table/database rename | Rename from the tree | Not exposed; SQL only | S |
+| 16 | Saved queries in the tree | Named queries stored per connection | Shipped: `queries.json` per connection plus shared queries migrated from old snippets; save/rename/delete/open. | S |
+| 17 | Table/database rename | Rename from the tree | Shipped: table rename on MySQL/MariaDB/PostgreSQL and PostgreSQL database rename, with SQL preview. MySQL/MariaDB database rename, views and schemas are refused. | S |
 | 18 | HTTP tunnel / cloud | Reach databases through an HTTP relay, cloud sync | Out of scope for now | L |
 
 ## Shipped in the Navicat-gap increment
@@ -48,9 +48,9 @@ what the code and tests show, not a wish list.
 SSH tunneling, server-side cancellation, data and schema compare, EXPLAIN plan
 tree, form-based query builder, logical backup/restore, in-app scheduled jobs,
 user/role management, read-only ER canvas, XLSX/XML transfer, query parameters,
-multiple result sets, TLS client certificates, **Edit row** for single-table
-query results and the `mongodb+srv://` endpoint fix.
+multiple result sets, TLS client certificates, **Edit row** for table data and
+single-table query results, saved queries in the tree, rename objects, foreign-key
+editing and the `mongodb+srv://` endpoint fix.
 
-Remaining follow-ups: server monitor, FK editing, table form/pivot/chart views,
-saved queries in the tree and HTTP/cloud tunnel. A `mongodb+srv://` connection
-still cannot use an SSH tunnel.
+Remaining follow-ups: server monitor, pivot/chart views and HTTP/cloud tunnel. A
+`mongodb+srv://` connection still cannot use an SSH tunnel.

@@ -737,6 +737,7 @@ fn infer_design(table: &str, headers: &[String], rows: &[Vec<String>]) -> AppRes
         original_name: None,
         columns,
         indexes: vec![],
+        foreign_keys: vec![],
         comment: None,
         engine: None,
         charset: None,

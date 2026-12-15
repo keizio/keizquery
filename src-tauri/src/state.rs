@@ -8,6 +8,7 @@ use crate::profiles::ProfileStore;
 pub struct AppState {
     pub data_dir: std::path::PathBuf,
     pub profiles: ProfileStore,
+    pub queries: crate::saved::SavedQueryStore,
     pub pools: Mutex<HashMap<PoolKey, PoolEntry>>,
     pub terminals: Mutex<HashMap<String, crate::terminal::TermHandle>>,
     pub tunnels: tokio::sync::Mutex<HashMap<String, crate::ssh::TunnelEntry>>,
@@ -20,10 +21,12 @@ pub struct AppState {
 impl AppState {
     pub fn load(data_dir: std::path::PathBuf) -> AppResult<Self> {
         let profiles = ProfileStore::load(&data_dir)?;
+        let queries = crate::saved::SavedQueryStore::load(&data_dir)?;
         let scheduler = crate::scheduler::Scheduler::load(&data_dir)?;
         Ok(Self {
             data_dir,
             profiles,
+            queries,
             pools: Mutex::new(HashMap::new()),
             terminals: Mutex::new(HashMap::new()),
             tunnels: tokio::sync::Mutex::new(HashMap::new()),
