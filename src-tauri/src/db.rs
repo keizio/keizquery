@@ -318,6 +318,28 @@ fn append_uri_param(uri: &str, param: &str) -> String {
     format!("{uri}{separator}{param}")
 }
 
+fn mongo_auth<'a>(
+    profile: &ConnectionProfile,
+    password: Option<&'a str>,
+) -> AppResult<Option<&'a str>> {
+    if profile.username.trim().is_empty() {
+        return Ok(None);
+    }
+    if password.is_some_and(|value| !value.is_empty()) {
+        return Ok(password);
+    }
+    if profile
+        .connection_string
+        .as_deref()
+        .is_some_and(crate::connstr::has_password)
+    {
+        return Ok(None);
+    }
+    Err(AppError::validation(
+        "MongoDB needs the password for this user. Unlock the Keychain and allow access, or edit the connection and enter the password.",
+    ))
+}
+
 /// Keep a direct SRV connection's URI untouched: the profile port is only the
 /// parsed default. A tunnel endpoint cannot be expressed in an SRV URI, so it is
 /// refused instead of silently connecting around the tunnel.
@@ -418,6 +440,7 @@ pub async fn build_pool_at(
             Ok(PoolKind::Pg(pool))
         }
         Dialect::Mongodb => {
+            let password = mongo_auth(profile, password)?;
             let endpoint = mongo_endpoint(profile, host, port)?;
             let client =
                 mongodb::Client::with_uri_str(mongo_uri_at(profile, password, endpoint)).await?;
@@ -649,5 +672,23 @@ mod mongo_uri_tests {
         let error = mongo_endpoint(&profile, "127.0.0.1", 27018).unwrap_err();
         assert_eq!(error.code, "validation");
         assert!(error.message.contains("SSH tunnel"));
+    }
+
+    #[test]
+    fn refuses_a_missing_password_instead_of_scram_failure() {
+        let profile = srv_profile();
+        let error = mongo_auth(&profile, None).unwrap_err();
+        assert_eq!(error.code, "validation");
+        assert!(error.message.contains("Keychain"));
+        assert_eq!(mongo_auth(&profile, Some("secret")).unwrap(), Some("secret"));
+
+        let mut anonymous = srv_profile();
+        anonymous.username.clear();
+        assert_eq!(mongo_auth(&anonymous, None).unwrap(), None);
+
+        let mut embedded = profile;
+        embedded.connection_string =
+            Some("mongodb+srv://alice:secret@cluster0.example.net/app".to_string());
+        assert_eq!(mongo_auth(&embedded, None).unwrap(), None);
     }
 }

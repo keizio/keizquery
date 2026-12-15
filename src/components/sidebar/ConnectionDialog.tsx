@@ -246,7 +246,7 @@ export function ConnectionDialog({ profile, onClose }: Props) {
     setForm((current) => ({ ...current, [key]: value }));
     setTestResult(null);
     setTestError(null);
-    if (key === "name" || key === "host" || key === "port") {
+    if (key === "name" || key === "host" || key === "port" || key === "password") {
       setFieldErrors((current) => {
         if (!current[key]) return current;
         const next = { ...current };
@@ -329,6 +329,15 @@ export function ConnectionDialog({ profile, onClose }: Props) {
         errors.connectionString = "Paste a connection string.";
       } else if (parsed.error) {
         errors.connectionString = parsed.error;
+      }
+      if (
+        effectiveDialect === "mongodb" &&
+        Boolean(uriValue?.username) &&
+        !uriValue?.hasPassword &&
+        form.password.length === 0 &&
+        !profile?.id
+      ) {
+        errors.password = "Enter the password for this MongoDB user.";
       }
     } else {
       if (!form.host.trim()) errors.host = "Host is required.";
@@ -694,11 +703,15 @@ export function ConnectionDialog({ profile, onClose }: Props) {
                       : "optional"
                 }
                 autoComplete="new-password"
+                aria-invalid={Boolean(fieldErrors.password)}
               />
+              {fieldErrors.password ? (
+                <span className="field-error">{fieldErrors.password}</span>
+              ) : null}
               <span className="field-hint">
                 {uriValue?.hasPassword
                   ? "The password in the URI wins; it is stored in the OS keychain, not in the profile."
-                  : "Blank keeps a saved password. An explicit password is used only when the URI has none."}
+                  : "Blank keeps a saved password. An explicit password is used only when the URI has none. Atlas URIs usually omit it; enter it here if the saved secret cannot be read."}
               </span>
             </label>
           </>

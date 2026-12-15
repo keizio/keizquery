@@ -355,6 +355,10 @@ These are real limits of 0.1.0, not a wish list:
 - No `ssh-agent` or `~/.ssh/config`; SSH is password or key file with TOFU host
   keys.
 - A client key must be unencrypted PEM; no passphrase is stored.
+- After installing a rebuilt ad-hoc app, macOS may ask once to allow Keychain
+  access; approve it, or enter the password in the connection dialog so the saved
+  secret is replaced. A MongoDB user with no password is a clear error, not
+  `SCRAM failure`.
 - A `mongodb+srv://` URI cannot use an SSH tunnel; use `mongodb://host:port` for a
   tunnel.
 - Query positional values are bound per statement; a `?`/`$n` prompt asks once

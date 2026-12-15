@@ -36,6 +36,10 @@ cannot open a database connection, read a password, or call a shell directly.
   No password is ever written there.
 - Passwords go to the OS keychain (`keyring` crate, service `com.keiz.query`,
   account = profile id). MariaDB and PostgreSQL use their own entries.
+- A saved secret is read with a 10-second allowance for the macOS Keychain access
+  prompt. A rebuilt ad-hoc app is not trusted automatically, so the connection
+  dialog's Password field covers a refused read; a MongoDB user with no password
+  is a `validation` error instead of a driver SCRAM failure.
 - The pool cache is keyed by profile id on MySQL/MariaDB/MongoDB and by
   `(profile id, database)` on PostgreSQL, so each accessible database gets its
   own lazy pool. Entries are closed after 10 minutes idle and on disconnect,

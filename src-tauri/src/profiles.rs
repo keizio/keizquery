@@ -148,19 +148,28 @@ pub fn get_password(id: &str) -> AppResult<Option<String>> {
     }
 }
 
-/// Reads a saved password without letting a locked system keychain freeze the
-/// command. macOS blocks inside SecKeychainFindGenericPassword with no timeout,
-/// so the lookup runs on a throwaway thread and is abandoned after two seconds.
-pub async fn password_async(id: &str) -> Option<String> {
-    let id = id.to_string();
+/// Read a saved secret on a worker thread so a locked Keychain cannot freeze
+/// the command. macOS can ask the user to allow a rebuilt app while the read is
+/// blocked; give that prompt time to appear instead of silently connecting
+/// without the password (which fails MongoDB SCRAM with "no password supplied").
+async fn read_secret(
+    account: String,
+    get: fn(&str) -> AppResult<Option<String>>,
+) -> Option<String> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
-        let _ = tx.send(get_password(&id).ok().flatten());
+        let _ = tx.send(get(&account).ok().flatten());
     });
-    match tokio::time::timeout(std::time::Duration::from_secs(2), rx).await {
+    match tokio::time::timeout(std::time::Duration::from_secs(10), rx).await {
         Ok(Ok(value)) => value,
         _ => None,
     }
+}
+
+/// Reads a saved password without letting a locked system keychain freeze the
+/// command.
+pub async fn password_async(id: &str) -> Option<String> {
+    read_secret(id.to_string(), get_password).await
 }
 
 pub fn delete_password(id: &str) -> AppResult<()> {
@@ -217,29 +226,14 @@ pub fn delete_ssh_passphrase(id: &str) -> AppResult<()> {
     }
 }
 
-/// Read a saved SSH secret without letting a locked keychain block the command.
+/// Read a saved SSH secret without letting a Keychain access prompt block the
+/// command.
 pub async fn ssh_password_async(id: &str) -> Option<String> {
-    let id = id.to_string();
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(get_ssh_password(&id).ok().flatten());
-    });
-    match tokio::time::timeout(std::time::Duration::from_secs(2), rx).await {
-        Ok(Ok(value)) => value,
-        _ => None,
-    }
+    read_secret(format!("{id}:ssh"), get_ssh_password).await
 }
 
 pub async fn ssh_passphrase_async(id: &str) -> Option<String> {
-    let id = id.to_string();
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(get_ssh_passphrase(&id).ok().flatten());
-    });
-    match tokio::time::timeout(std::time::Duration::from_secs(2), rx).await {
-        Ok(Ok(value)) => value,
-        _ => None,
-    }
+    read_secret(format!("{id}:ssh-key"), get_ssh_passphrase).await
 }
 
 pub fn new_profile(input: crate::types::ConnectionInput) -> ConnectionProfile {

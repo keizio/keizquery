@@ -16,6 +16,40 @@ Time box: one session. This is a prototype, not a production release.
 | 2 | MongoDB live: insert, find/filter/sort, update, delete, indexes, drop | **Pass** |
 | 3 | Desktop window completes one query end-to-end | **Pass** — connected "Demo MySQL" (127.0.0.1:13306), expanded `keizdb`, opened `keiz_demo` (3 rows in the grid at 23 ms), ran `SELECT name, qty FROM keiz_demo ORDER BY qty DESC` in a Query tab; result 3 rows in 2 ms. |
 
+## Increment: MongoDB saved password (15 Dec)
+
+`mongodb+srv://` profiles saved before the rebuild failed with
+`Kind: SCRAM failure: no password supplied`: the Keychain lookup was abandoned
+after two seconds, so the driver received a URI with a user and no password.
+
+```bash
+pnpm build
+# exit 0
+
+cd src-tauri && cargo test --lib
+# 86 passed, 0 failed, 16 ignored
+
+# MongoDB demo container on 17017:
+cd src-tauri && cargo test --lib smoke::smoke_mongo_crud -- --ignored --nocapture
+# ok
+```
+
+- A manual probe of the saved `devapp` profile returned no password after the
+  two-second limit; the item exists in the login keychain and has a 16-character
+  secret.
+- The lookup now waits 10 seconds so the macOS "allow access" prompt can be
+  answered instead of silently connecting without the password.
+- A MongoDB user with no password is now refused with `validation` and names the
+  Keychain, instead of reaching the driver as `SCRAM failure`.
+- The connection dialog already had a Password field in URI mode; it now requires
+  that password for a new MongoDB URI whose user has no password in the URI.
+
+Not verified:
+
+- Answering the real Keychain prompt and completing a live `mongodb+srv://`
+  SCRAM handshake (needs the user's Atlas cluster and password).
+- The prompt is a macOS UI event; `cargo test` cannot drive it.
+
 ## Increment: Edit row and `mongodb+srv://` endpoint (15 Dec)
 
 Two changes: the **Edit row** form for single-table, join-free query results, and
