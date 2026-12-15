@@ -16,6 +16,38 @@ Time box: one session. This is a prototype, not a production release.
 | 2 | MongoDB live: insert, find/filter/sort, update, delete, indexes, drop | **Pass** |
 | 3 | Desktop window completes one query end-to-end | **Pass** — connected "Demo MySQL" (127.0.0.1:13306), expanded `keizdb`, opened `keiz_demo` (3 rows in the grid at 23 ms), ran `SELECT name, qty FROM keiz_demo ORDER BY qty DESC` in a Query tab; result 3 rows in 2 ms. |
 
+## Increment: Edit row in the table data tab (15 Dec)
+
+The table data tab now exposes **Edit row** for a single-row selection. The form
+stages its changed fields and the existing **Apply** writes them.
+
+```bash
+pnpm build
+# exit 0; one >500 kB chunk warning
+
+cd src-tauri && cargo test --lib
+# 86 passed, 0 failed, 16 ignored (no Rust change in this increment)
+
+pnpm screenshots
+# seven PNGs; form.png still shows the query-result form and “Save changes”
+```
+
+- A temporary Playwright check (not committed) opened
+  `appdb.public.customers`, selected the `Ada Lovelace` row, right-clicked,
+  chose **Edit row**, and saw the form with the read-only `id` and the
+  **Stage changes** button plus “Only changed fields are staged; Apply commits
+  them.” The temporary screenshot was deleted afterwards.
+- The item is now visible for a single-row selection even when it cannot edit, with
+  the reason as its hint: read-only profile, view, schema loading/error, no primary
+  key, a new row or a row staged for delete.
+
+Not verified:
+
+- A live staged edit from the form followed by Apply; that path is the existing
+  `updateRow`, exercised by the smoke suite, not by a UI test.
+- Generated/identity non-key columns, wide tables and a row deleted concurrently
+  while the form is open.
+
 ## Increment: MongoDB saved password (15 Dec)
 
 `mongodb+srv://` profiles saved before the rebuild failed with

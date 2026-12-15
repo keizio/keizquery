@@ -74,6 +74,37 @@ function sameName(left: string, right: string): boolean {
  * Returns null whenever the mapping cannot be exact, so the caller only offers the
  * form editor for rows it can safely key and update.
  */
+export function buildTableEditRowTarget(
+  database: string,
+  schema: string,
+  table: string,
+  tableSchema: TableSchema,
+): EditRowTarget {
+  const fields = tableSchema.columns.map((column, index) => {
+    const kind = inferKind(column.typeName);
+    return {
+      resultIndex: index,
+      label: column.name,
+      source: column.name,
+      typeName: column.typeName,
+      kind,
+      primaryKey: column.primaryKey,
+      nullable: column.nullable,
+      readOnly: column.primaryKey || kind === "bytes",
+    };
+  });
+  return {
+    setIndex: 0,
+    database,
+    schema,
+    table: tableSchema.name || table,
+    primaryKey: tableSchema.columns
+      .filter((column) => column.primaryKey)
+      .map((column) => column.name),
+    fields,
+  };
+}
+
 export function buildEditRowTarget(
   setIndex: number,
   target: QueryTarget,

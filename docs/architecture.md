@@ -93,6 +93,9 @@ marked, never silently dropped.
   present in the result, and the profile is writable. The form sends only changed
   columns through `update_row`, keyed by the original primary key, and updates the
   grid row in place; no transaction is opened and no full row is fetched.
+- A table-data row opens the same form, but its changes enter the existing staged
+  edit model and **Apply** writes them with `update_row`. New rows, deletes and
+  the table-wide Apply stay inline; the form never writes on its own.
 
 ## 5. Why values are rendered, not bound
 
@@ -172,8 +175,9 @@ the libpq wording in its enum documentation. Through an SSH tunnel the peer is
 ## 10. Known limits (deliberate)
 
 - No SSH agent forwarding, proxy support or TLS for MongoDB profiles.
-- No form view for tables, pivot or chart; **Edit row** exists only for
-  single-table, join-free query results with a primary key.
+- No form view for tables, pivot or chart; **Edit row** opens a form for a
+  table-data row (staged changes) or a single-table, join-free query result with a
+  primary key.
 - A `mongodb+srv://` profile cannot use an SSH tunnel; use `mongodb://host:port`.
 - No ER canvas, data sync, scheduler, user management, Excel/XML.
 - PostgreSQL arrays/composites and MySQL spatial values render as text/marked

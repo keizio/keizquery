@@ -69,18 +69,19 @@ SQL profiles can verify the server and present a client certificate: set
 certificate and unencrypted client key. Paths are stored, never the key or a
 passphrase.
 
-### Edit a result row as a form
+### Edit a row as a form
 
 <a href="docs/screenshots/form.png">
   <img src="docs/screenshots/form.png" alt="Edit row form for a single-table PostgreSQL query result with a read-only primary key" width="100%">
 </a>
 
-Right-click a result cell from a single-table, join-free `SELECT` and choose
-**Edit row**. Every result column appears as a typed field; the primary key stays
-read-only, `NULL` has its own toggle and binary values are read-only. **Save**
-sends only the fields you changed, keyed by the primary key, and updates that row
-in the grid in place. The item is hidden for joins, views, tables without a
-primary key and read-only profiles.
+In a table's data tab, select a row and right-click **Edit row**; in a query tab,
+right-click a result cell from a single-table, join-free `SELECT`. Every column
+appears as a typed field; the primary key stays read-only, `NULL` has its own toggle
+and binary values are read-only. A query result saves only the fields you changed,
+keyed by the primary key, and updates that row in place. A table-data form stages
+only the changed fields, and **Apply** writes them; both are disabled with a reason
+for views, tables without a primary key and read-only profiles.
 
 ### Editable data grid
 
@@ -145,7 +146,7 @@ be created, renamed or dropped from the tree.
 | SQL editor | ✓ | ✓ schema-aware | — |
 | Query parameters | `?` and `:name` | `$n` and `:name` | — |
 | Result sets | one per statement | one per statement | — |
-| Row form editor | single-table `SELECT` | single-table `SELECT` | document JSON editor |
+| Row form editor | table row + single-table `SELECT` | table row + single-table `SELECT` | document JSON editor |
 | TLS certificates | CA + client cert | CA + client cert | URI `tls` only |
 | Typed data grid | ✓ staged edits | ✓ staged edits | document grid |
 | Table designer | ✓ | ✓ | index manager |
@@ -363,8 +364,9 @@ These are real limits of 0.1.0, not a wish list:
   tunnel.
 - Query positional values are bound per statement; a `?`/`$n` prompt asks once
   and remembers values for the open tab only.
-- No form view for tables, no pivot and no chart; the **Edit row** form exists only
-  for single-table, join-free query results with a primary key.
+- No separate form view, pivot or chart; **Edit row** opens a form for a
+  table-data row (staged, then Apply) or a single-table, join-free query result
+  with a primary key.
 - No server monitor or visual explain tree.
 - The table designer edits columns and indexes; foreign-key editing is read-only.
 - PostgreSQL backup/restore, schema compare and ER are schema-scoped. A whole

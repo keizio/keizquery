@@ -61,6 +61,7 @@ import {
 } from "../../lib/grid-selection";
 import { copyAsCsv, copyAsJson, copyAsTsv } from "../../lib/sql-copy";
 import { copyText } from "../../lib/clipboard";
+import { buildTableEditRowTarget, type EditRowTarget } from "../../lib/edit-row";
 import { formatDuration } from "../../lib/format";
 import { newId } from "../../lib/storage";
 import { useApp, type TableDataDocTab } from "../../state/app";
@@ -69,6 +70,7 @@ import { ContextMenu, type MenuItem } from "../ui/ContextMenu";
 import { ConfirmDialog } from "../ui/ConfirmDialog";
 import { EmptyState, ErrorState } from "../ui/Feedback";
 import { CellViewer, type ViewerCell } from "./CellViewer";
+import { EditRowDialog } from "../query/EditRowDialog";
 import { FilterBuilder, FILTER_OPS, type DraftFilter } from "./FilterBuilder";
 import { ExportDialog } from "../transfer/ExportDialog";
 import { ImportDialog } from "../transfer/ImportDialog";
@@ -163,6 +165,10 @@ export function DataTab({ tab }: { tab: TableDataDocTab }) {
   const [stale, setStale] = useState(false);
   const [pendingAction, setPendingAction] = useState<(() => void) | null>(null);
   const [transfer, setTransfer] = useState<"import" | "export" | null>(null);
+  const [rowForm, setRowForm] = useState<{
+    rowKey: string;
+    initial: Record<string, Cell>;
+  } | null>(null);
 
   const requestToken = useRef(0);
   const gridRef = useRef<HTMLDivElement>(null);
@@ -203,6 +209,10 @@ export function DataTab({ tab }: { tab: TableDataDocTab }) {
   );
   const canEdit =
     !readOnlyProfile && !isView && !schemaError && !schemaLoading && pkColumns.length > 0;
+  const rowFormTarget = useMemo<EditRowTarget | null>(() => {
+    if (!rowForm || !schema) return null;
+    return buildTableEditRowTarget(tab.database, tab.schema, tab.table, schema);
+  }, [rowForm, schema, tab.database, tab.schema, tab.table]);
 
   const fetchPage = useCallback(async () => {
     const token = ++requestToken.current;
@@ -477,6 +487,24 @@ export function DataTab({ tab }: { tab: TableDataDocTab }) {
   const setCellValue = (rowKey: string, column: string, value: Cell) => {
     if (!canEdit) return;
     commitCell(rowKey, column, value);
+  };
+
+  const openRowForm = (rowKey: string) => {
+    const row = displayRows.find((item) => item.key === rowKey);
+    if (!canEdit || !schema || !row || row.kind !== "existing") return;
+    const initial: Record<string, Cell> = {};
+    for (const column of schema.columns) {
+      initial[column.name] = currentCell(rowKey, column.name);
+    }
+    setRowForm({ rowKey, initial });
+  };
+
+  const stageRow = (changes: Record<string, Cell>) => {
+    if (!rowForm) return;
+    for (const [column, cell] of Object.entries(changes)) {
+      commitCell(rowForm.rowKey, column, cell);
+    }
+    setRowForm(null);
   };
 
   const addRow = () => {
@@ -855,8 +883,40 @@ export function DataTab({ tab }: { tab: TableDataDocTab }) {
       : undefined;
   const hasExistingRows = selectionRows.some((row) => row.kind === "existing");
 
+  const rowFormReason = !menuRow
+    ? null
+    : menuRow.kind === "insert"
+      ? "New rows are edited inline"
+      : deletes.has(Number(menuRow.key.slice(2)))
+        ? "Row is staged for delete"
+        : readOnlyProfile
+          ? "Read-only profile"
+          : isView
+            ? "Views cannot be edited"
+            : schemaLoading
+              ? "Loading table schema…"
+              : schemaError
+                ? "Table schema is unavailable"
+                : pkColumns.length === 0
+                  ? "Table has no primary key"
+                  : !canEdit
+                    ? "Editing is unavailable"
+                    : null;
+
   const gridMenuItems: MenuItem[] = menu
     ? [
+        ...(menuSingleRow && menuRow
+          ? ([
+              {
+                label: "Edit row",
+                icon: <Pencil size={13} />,
+                hint: rowFormReason ?? undefined,
+                disabled: Boolean(rowFormReason),
+                onSelect: () => openRowForm(menuRow.key),
+              },
+              { label: "", separator: true },
+            ] as MenuItem[])
+          : []),
         ...(menuSingleCell && focusedRow && focusedColumn
           ? ([
               {
@@ -1439,6 +1499,18 @@ export function DataTab({ tab }: { tab: TableDataDocTab }) {
       ) : null}
 
       {viewer ? <CellViewer value={viewer} onClose={() => setViewer(null)} /> : null}
+
+      {rowForm && rowFormTarget ? (
+        <EditRowDialog
+          mode="stage"
+          target={rowFormTarget}
+          initial={rowForm.initial}
+          saving={false}
+          error={null}
+          onSave={stageRow}
+          onClose={() => setRowForm(null)}
+        />
+      ) : null}
 
       {applyConfirm ? (
         <ConfirmDialog

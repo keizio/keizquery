@@ -14,6 +14,7 @@ interface Props {
   initial: Record<string, Cell>;
   saving: boolean;
   error: IpcError | null;
+  mode?: "save" | "stage";
   onSave: (changes: Record<string, Cell>) => void;
   onClose: () => void;
 }
@@ -76,6 +77,7 @@ export function EditRowDialog({
   initial,
   saving,
   error,
+  mode = "save",
   onSave,
   onClose,
 }: Props) {
@@ -125,6 +127,7 @@ export function EditRowDialog({
   const { changes, invalid } = collect();
   const changed = Object.keys(changes).length > 0;
   const firstEditable = target.fields.findIndex((field) => !field.readOnly);
+  const staging = mode === "stage";
 
   const submit = () => {
     if (saving || invalid || !changed) return;
@@ -147,7 +150,9 @@ export function EditRowDialog({
       footer={
         <>
           <span className="dialog-foot-note">
-            Only changed fields are sent; the primary key identifies the row.
+            {staging
+              ? "Only changed fields are staged; Apply commits them."
+              : "Only changed fields are sent; the primary key identifies the row."}
           </span>
           <span className="dialog-foot-spacer" />
           <button type="button" className="btn" onClick={onClose} disabled={saving}>
@@ -159,7 +164,7 @@ export function EditRowDialog({
             onClick={submit}
             disabled={saving || invalid || !changed}
           >
-            {saving ? "Saving…" : "Save changes"}
+            {saving ? "Saving…" : staging ? "Stage changes" : "Save changes"}
           </button>
         </>
       }

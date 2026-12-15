@@ -46,8 +46,9 @@ as open work, not claimed.
 - TLS client keys must be unencrypted PEM; no passphrase is stored.
 - Query parameters render typed values through the one escaper; there is no raw
   SQL escape hatch.
-- No form view for tables, pivot or chart; **Edit row** exists only for
-  single-table, join-free query results with a primary key.
+- No form view for tables, pivot or chart; **Edit row** opens a form for a
+  table-data row (staged, then Apply) or a single-table, join-free query result
+  (with a primary key).
 - PostgreSQL browsers every accessible database: `connection → database → schema
   → objects`, with a lazy pool per database and `search_path` set per execution.
 - Table designer alters columns/indexes only; FKs are shown, not edited.

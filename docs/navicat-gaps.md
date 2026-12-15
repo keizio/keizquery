@@ -36,7 +36,7 @@ what the code and tests show, not a wish list.
 | 10 | Visual query builder | Drag tables, tick columns, auto-join | Shipped: form-based SELECT builder (tables, columns, joins, filters, sort, limit). No drag canvas. | L |
 | 11 | Foreign-key editor | Edit FKs, checks, triggers in the designer | FKs shown read-only; PK changes warned | M |
 | 12 | Query cancellation | Cancel the statement on the server | Shipped: KILL QUERY / pg_cancel_backend, plus force terminate. | S |
-| 13 | Form / pivot / chart view | Browse one row as a form, pivot and chart results | Partial: **Edit row** form for single-table, join-free query results with a PK; no table form view, pivot or chart. | M |
+| 13 | Form / pivot / chart view | Browse one row as a form, pivot and chart results | Partial: **Edit row** form for table-data rows (staged) and single-table, join-free query results with a PK; no separate form view, pivot or chart. | M |
 | 14 | Excel / XML transfer | XLSX and XML import/export | Shipped: XLSX and XML import/export. | S |
 | 15 | Schema compare | Diff two schemas, generate migration SQL | Shipped: column/index/PK schema diff with SQL preview and transactional apply (same family). | M |
 | 16 | Saved queries in the tree | Named queries stored per connection | History and snippets in local storage only | S |
