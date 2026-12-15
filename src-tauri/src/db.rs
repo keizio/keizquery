@@ -163,6 +163,8 @@ fn mysql_ssl(mode: SslMode) -> MySqlSslMode {
         SslMode::Disable => MySqlSslMode::Disabled,
         SslMode::Prefer => MySqlSslMode::Preferred,
         SslMode::Require => MySqlSslMode::Required,
+        SslMode::VerifyCa => MySqlSslMode::VerifyCa,
+        SslMode::VerifyFull => MySqlSslMode::VerifyIdentity,
     }
 }
 
@@ -171,7 +173,47 @@ fn pg_ssl(mode: SslMode) -> PgSslMode {
         SslMode::Disable => PgSslMode::Disable,
         SslMode::Prefer => PgSslMode::Prefer,
         SslMode::Require => PgSslMode::Require,
+        SslMode::VerifyCa => PgSslMode::VerifyCa,
+        SslMode::VerifyFull => PgSslMode::VerifyFull,
     }
+}
+
+fn with_mysql_tls(
+    mut opts: MySqlConnectOptions,
+    profile: &ConnectionProfile,
+) -> AppResult<MySqlConnectOptions> {
+    crate::tls::validate(profile)?;
+    if let Some(files) = crate::tls::files(profile) {
+        if let Some(path) = files.ca_path.filter(|p| !p.trim().is_empty()) {
+            opts = opts.ssl_ca(path);
+        }
+        if let Some(path) = files.client_cert_path.filter(|p| !p.trim().is_empty()) {
+            opts = opts.ssl_client_cert(path);
+        }
+        if let Some(path) = files.client_key_path.filter(|p| !p.trim().is_empty()) {
+            opts = opts.ssl_client_key(path);
+        }
+    }
+    Ok(opts)
+}
+
+fn with_pg_tls(
+    mut opts: PgConnectOptions,
+    profile: &ConnectionProfile,
+) -> AppResult<PgConnectOptions> {
+    crate::tls::validate(profile)?;
+    if let Some(files) = crate::tls::files(profile) {
+        if let Some(path) = files.ca_path.filter(|p| !p.trim().is_empty()) {
+            opts = opts.ssl_root_cert(path);
+        }
+        if let Some(path) = files.client_cert_path.filter(|p| !p.trim().is_empty()) {
+            opts = opts.ssl_client_cert(path);
+        }
+        if let Some(path) = files.client_key_path.filter(|p| !p.trim().is_empty()) {
+            opts = opts.ssl_client_key(path);
+        }
+    }
+    Ok(opts)
 }
 
 pub fn mongo_uri(profile: &ConnectionProfile, password: Option<&str>) -> String {
@@ -276,6 +318,25 @@ fn append_uri_param(uri: &str, param: &str) -> String {
     format!("{uri}{separator}{param}")
 }
 
+/// Keep a direct SRV connection's URI untouched: the profile port is only the
+/// parsed default. A tunnel endpoint cannot be expressed in an SRV URI, so it is
+/// refused instead of silently connecting around the tunnel.
+fn mongo_endpoint<'a>(
+    profile: &ConnectionProfile,
+    host: &'a str,
+    port: u16,
+) -> AppResult<Option<(&'a str, u16)>> {
+    if !crate::connstr::is_srv(profile) {
+        return Ok(Some((host, port)));
+    }
+    if host == profile.host && port == profile.port {
+        return Ok(None);
+    }
+    Err(AppError::validation(
+        "A mongodb+srv:// connection cannot use an SSH tunnel; use mongodb:// with the host and port.",
+    ))
+}
+
 pub async fn build_pool(
     profile: &ConnectionProfile,
     password: Option<&str>,
@@ -312,6 +373,7 @@ pub async fn build_pool_at(
             if let Some(db) = &profile.database {
                 opts = opts.database(db);
             }
+            opts = with_mysql_tls(opts, profile)?;
             opts = opts.disable_statement_logging();
             let pool = MySqlPoolOptions::new()
                 .max_connections(5)
@@ -346,6 +408,7 @@ pub async fn build_pool_at(
             } else if profile.connection_string.is_none() {
                 opts = opts.database("postgres");
             }
+            opts = with_pg_tls(opts, profile)?;
             opts = opts.disable_statement_logging();
             let pool = PgPoolOptions::new()
                 .max_connections(5)
@@ -355,12 +418,9 @@ pub async fn build_pool_at(
             Ok(PoolKind::Pg(pool))
         }
         Dialect::Mongodb => {
-            let client = mongodb::Client::with_uri_str(mongo_uri_at(
-                profile,
-                password,
-                Some((host, port)),
-            ))
-            .await?;
+            let endpoint = mongo_endpoint(profile, host, port)?;
+            let client =
+                mongodb::Client::with_uri_str(mongo_uri_at(profile, password, endpoint)).await?;
             Ok(PoolKind::Mongo(client))
         }
     }
@@ -505,6 +565,7 @@ mod live_connstr {
             password: None,
             database: None,
             ssl: None,
+            ssl_files: None,
             color: None,
             read_only: None,
             connection_string: Some(uri.into()),
@@ -531,5 +592,62 @@ mod live_connstr {
         ] {
             check(uri).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod mongo_uri_tests {
+    use super::*;
+    use crate::types::{ConnectionProfile, Dialect, SslMode};
+
+    fn srv_profile() -> ConnectionProfile {
+        ConnectionProfile {
+            id: "srv".to_string(),
+            name: "srv".to_string(),
+            dialect: Dialect::Mongodb,
+            host: "cluster0.example.net".to_string(),
+            port: 27017,
+            username: "alice".to_string(),
+            database: Some("app".to_string()),
+            ssl: SslMode::Prefer,
+            ssl_files: None,
+            color: None,
+            read_only: false,
+            created_at: String::new(),
+            connection_string: Some(
+                "mongodb+srv://alice@cluster0.example.net/app?retryWrites=true".to_string(),
+            ),
+            ssh: None,
+        }
+    }
+
+    #[test]
+    fn keeps_the_endpoint_for_non_srv_profiles() {
+        let mut profile = srv_profile();
+        profile.connection_string = Some("mongodb://alice@db.example.net/app".to_string());
+        assert_eq!(
+            mongo_endpoint(&profile, "127.0.0.1", 27018).unwrap(),
+            Some(("127.0.0.1", 27018))
+        );
+    }
+
+    #[test]
+    fn leaves_a_direct_srv_uri_without_a_port() {
+        let profile = srv_profile();
+        assert_eq!(
+            mongo_endpoint(&profile, &profile.host, profile.port).unwrap(),
+            None
+        );
+        let uri = mongo_uri(&profile, Some("secret"));
+        assert!(uri.starts_with("mongodb+srv://"));
+        assert!(!uri.contains(":27017"));
+    }
+
+    #[test]
+    fn refuses_an_srv_tunnel_endpoint() {
+        let profile = srv_profile();
+        let error = mongo_endpoint(&profile, "127.0.0.1", 27018).unwrap_err();
+        assert_eq!(error.code, "validation");
+        assert!(error.message.contains("SSH tunnel"));
     }
 }

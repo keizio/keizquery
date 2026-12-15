@@ -11,6 +11,7 @@ mod error;
 mod mongo;
 mod profiles;
 mod query;
+mod qtarget;
 mod scheduler;
 mod schema;
 #[cfg(test)]
@@ -18,6 +19,7 @@ mod smoke;
 mod ssh;
 mod state;
 mod terminal;
+mod tls;
 mod transfer;
 mod types;
 mod users;
@@ -66,6 +68,9 @@ fn save_connection(
         }
         if profile.ssh.is_none() {
             profile.ssh = existing.ssh;
+        }
+        if profile.ssl_files.is_none() {
+            profile.ssl_files = existing.ssl_files;
         }
     }
     if let Some(password) = ssh_password.as_deref() {
@@ -232,6 +237,7 @@ async fn execute_query(
     sql: String,
     limit: Option<u32>,
     query_id: Option<String>,
+    params: Option<QueryParams>,
 ) -> AppResult<QueryResult> {
     query::execute_with_cancel(
         &state,
@@ -241,8 +247,31 @@ async fn execute_query(
         &sql,
         limit,
         query_id.as_deref(),
+        params.as_ref(),
     )
     .await
+}
+
+#[tauri::command]
+fn scan_query_parameters(
+    state: State<'_, AppState>,
+    id: String,
+    sql: String,
+) -> AppResult<QueryParameters> {
+    let profile = db::profile(&state, &id)?;
+    Ok(query::scan_parameters(profile.dialect, &sql))
+}
+
+#[tauri::command]
+fn query_target(
+    state: State<'_, AppState>,
+    id: String,
+    database: String,
+    schema: String,
+    sql: String,
+) -> AppResult<Option<QueryTarget>> {
+    let profile = db::profile(&state, &id)?;
+    Ok(qtarget::target(profile.dialect, &database, &schema, &sql))
 }
 
 #[tauri::command]
@@ -328,6 +357,8 @@ pub fn run() {
             schema::create_schema,
             schema::drop_schema,
             execute_query,
+            scan_query_parameters,
+            query_target,
             fetch_rows,
             insert_row,
             update_row,

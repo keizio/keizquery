@@ -1286,6 +1286,32 @@ textarea.input {
   font-size: 9px;
 }
 
+.result-sets {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex-wrap: wrap;
+  padding: 4px 6px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-panel);
+  position: sticky;
+  top: 0;
+  z-index: 3;
+}
+
+.result-set-chip {
+  border: 1px solid transparent;
+}
+
+.pane-tab-danger {
+  color: var(--danger);
+}
+
+.pane-tab-danger.pane-tab-active {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
 .dot {
   display: inline-block;
   width: 5px;

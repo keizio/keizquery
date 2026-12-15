@@ -31,6 +31,7 @@ async fn state_with(
         username: user.to_string(),
         database: Some(database.to_string()),
         ssl: SslMode::Disable,
+        ssl_files: None,
         color: None,
         read_only: false,
         created_at: chrono::Utc::now().to_rfc3339(),
@@ -265,6 +266,17 @@ async fn smoke_mysql() {
 
     crud_roundtrip(&state, id, "keizdb", "keizdb", "keiz_smoke").await;
 
+    query::execute(
+        &state,
+        id,
+        "keizdb",
+        "keizdb",
+        "CREATE TABLE keiz_demo (id INT PRIMARY KEY)",
+        None,
+    )
+    .await
+    .expect("fixture table");
+
     let objects = schema::list_objects(&state, id, "keizdb", "keizdb").await.expect("objects");
     assert!(
         objects.iter().all(|o| !o.name.is_empty()),
@@ -272,6 +284,10 @@ async fn smoke_mysql() {
     );
     assert!(objects.iter().any(|o| o.name == "keiz_demo"));
     assert!(objects.iter().all(|o| o.name != "keiz_smoke"));
+
+    schema::drop_table(&state, id, "keizdb", "keizdb", "keiz_demo")
+        .await
+        .expect("drop fixture");
 
     let _ = std::fs::remove_dir_all(&state.data_dir);
 }
@@ -778,6 +794,7 @@ async fn add_profile(
         username: user.to_string(),
         database: Some(database.to_string()),
         ssl: SslMode::Disable,
+        ssl_files: None,
         color: None,
         read_only: false,
         created_at: chrono::Utc::now().to_rfc3339(),
@@ -907,5 +924,265 @@ async fn smoke_table_transfer() {
         )
         .await;
     }
+    let _ = std::fs::remove_dir_all(&state.data_dir);
+}
+
+// ------------------------------------------------- scripts, parameters, TLS
+
+#[tokio::test]
+#[ignore]
+async fn smoke_script_multi_results_mysql() {
+    let state = state_with("smoke-multi-mysql", Dialect::Mysql, 13306, "keizdb", "root", Some("rootpw")).await;
+    let id = "smoke-multi-mysql";
+    let result = query::execute(&state, id, "keizdb", "keizdb", "SELECT 1 AS a; SELECT 2 AS b", None)
+        .await
+        .expect("script");
+    assert_eq!(result.results.len(), 2);
+    assert_eq!(result.results[0].row_count, 1);
+    assert_eq!(result.results[1].columns[0].name, "b");
+    assert!(result.error.is_none());
+    assert_eq!(result.statements, 2);
+    assert_eq!(result.columns[0].name, "b");
+
+    let failure = query::execute(
+        &state,
+        id,
+        "keizdb",
+        "keizdb",
+        "SELECT 1; SELECT * FROM keiz_missing_table",
+        None,
+    )
+    .await
+    .expect("partial results");
+    assert_eq!(failure.results.len(), 2);
+    assert_eq!(failure.results[0].row_count, 1);
+    let error = failure.error.expect("statement error");
+    assert_eq!(error.index, 2);
+    assert_eq!(error.code, "db");
+    assert!(failure.results[1].error.is_some());
+    let _ = std::fs::remove_dir_all(&state.data_dir);
+}
+
+#[tokio::test]
+#[ignore]
+async fn smoke_script_multi_results_postgres() {
+    let state = state_with("smoke-multi-pg", Dialect::Postgres, 15432, "keizdb", "postgres", Some("rootpw")).await;
+    let id = "smoke-multi-pg";
+    let result = query::execute(&state, id, "keizdb", "public", "SELECT 1 AS a; SELECT 2 AS b", None)
+        .await
+        .expect("script");
+    assert_eq!(result.results.len(), 2);
+    assert_eq!(result.results[1].columns[0].name, "b");
+    assert!(result.error.is_none());
+    assert_eq!(result.statements, 2);
+
+    let failure = query::execute(
+        &state,
+        id,
+        "keizdb",
+        "public",
+        "SELECT 1; SELECT * FROM keiz_missing_table",
+        None,
+    )
+    .await
+    .expect("partial results");
+    assert_eq!(failure.results.len(), 2);
+    assert_eq!(failure.error.expect("statement error").index, 2);
+    let _ = std::fs::remove_dir_all(&state.data_dir);
+}
+
+#[tokio::test]
+#[ignore]
+async fn smoke_query_params_mysql() {
+    let state = state_with("smoke-params-mysql", Dialect::Mysql, 13306, "keizdb", "root", Some("rootpw")).await;
+    let id = "smoke-params-mysql";
+    let params = QueryParams {
+        positional: vec![Cell::Int { v: "1".into() }],
+        named: std::collections::BTreeMap::from([(
+            "name".to_string(),
+            Cell::Text { v: "beta".into() },
+        )]),
+    };
+    let result = query::execute_with_cancel(
+        &state,
+        id,
+        "keizdb",
+        "keizdb",
+        "SELECT ? AS a; SELECT :name AS b",
+        None,
+        None,
+        Some(&params),
+    )
+    .await
+    .expect("parameterized script");
+    assert_eq!(result.results[0].rows[0][0], Cell::Int { v: "1".into() });
+    assert_eq!(result.results[1].rows[0][0], Cell::Text { v: "beta".into() });
+
+    let scan = query::scan_parameters(Dialect::Mysql, "SELECT ? AS a; SELECT :name AS b");
+    assert_eq!(scan.positional, 1);
+    assert_eq!(scan.named, vec!["name".to_string()]);
+    assert!(!scan.mixed);
+
+    let missing = query::execute_with_cancel(
+        &state,
+        id,
+        "keizdb",
+        "keizdb",
+        "SELECT ? AS a",
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(missing.code, "validation");
+    let _ = std::fs::remove_dir_all(&state.data_dir);
+}
+
+#[tokio::test]
+#[ignore]
+async fn smoke_query_params_postgres() {
+    let state = state_with("smoke-params-pg", Dialect::Postgres, 15432, "keizdb", "postgres", Some("rootpw")).await;
+    let id = "smoke-params-pg";
+    let params = QueryParams {
+        positional: vec![Cell::Int { v: "1".into() }],
+        named: std::collections::BTreeMap::from([(
+            "name".to_string(),
+            Cell::Text { v: "beta".into() },
+        )]),
+    };
+    let result = query::execute_with_cancel(
+        &state,
+        id,
+        "keizdb",
+        "public",
+        "SELECT $1::int AS a; SELECT :name::text AS b",
+        None,
+        None,
+        Some(&params),
+    )
+    .await
+    .expect("parameterized script");
+    assert_eq!(result.results[0].rows[0][0], Cell::Int { v: "1".into() });
+    assert_eq!(result.results[1].rows[0][0], Cell::Text { v: "beta".into() });
+
+    let operator = query::execute(
+        &state,
+        id,
+        "keizdb",
+        "public",
+        "SELECT '{\"a\": 1}'::jsonb ? 'a' AS has",
+        None,
+    )
+    .await
+    .expect("jsonb operator");
+    assert_eq!(operator.rows[0][0], Cell::Bool { v: true });
+    let _ = std::fs::remove_dir_all(&state.data_dir);
+}
+
+fn tls_dir() -> Option<String> {
+    std::env::var("KEIZQ_TLS_DIR")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+}
+
+async fn tls_state(label: &str) -> AppState {
+    let dir = std::env::temp_dir().join(format!("keizq-smoke-{label}-{}", uuid::Uuid::new_v4()));
+    AppState::load(dir).expect("state")
+}
+
+fn tls_profile(
+    label: &str,
+    dialect: Dialect,
+    port: u16,
+    user: &str,
+    mode: SslMode,
+    dir: &str,
+) -> ConnectionProfile {
+    ConnectionProfile {
+        id: label.to_string(),
+        name: label.to_string(),
+        dialect,
+        host: "127.0.0.1".to_string(),
+        port,
+        username: user.to_string(),
+        database: Some("keizdb".to_string()),
+        ssl: mode,
+        ssl_files: Some(SslFiles {
+            ca_path: Some(format!("{dir}/ca.pem")),
+            client_cert_path: Some(format!("{dir}/client-cert.pem")),
+            client_key_path: Some(format!("{dir}/client-key.pem")),
+        }),
+        color: None,
+        read_only: false,
+        created_at: chrono::Utc::now().to_rfc3339(),
+        connection_string: None,
+        ssh: None,
+    }
+}
+
+#[tokio::test]
+#[ignore]
+async fn smoke_tls_mysql() {
+    let Some(dir) = tls_dir() else {
+        eprintln!("Set KEIZQ_TLS_DIR to the generated PKI directory to run the TLS tests.");
+        return;
+    };
+    let id = "smoke-tls-mysql";
+    let profile = tls_profile(id, Dialect::Mysql, 13406, "keizq_tls", SslMode::VerifyFull, &dir);
+    let state = tls_state(id).await;
+    state.profiles.upsert(profile.clone(), Some("rootpw")).expect("profile");
+
+    let kind = db::build_pool(&profile, Some("rootpw")).await.expect("verify-full connects");
+    drop(kind);
+
+    let mut verify_ca = profile.clone();
+    verify_ca.ssl = SslMode::VerifyCa;
+    db::build_pool(&verify_ca, Some("rootpw")).await.expect("verify-ca connects");
+
+    let mut without_cert = profile.clone();
+    without_cert.ssl = SslMode::Require;
+    without_cert.ssl_files = None;
+    let err = db::build_pool(&without_cert, Some("rootpw")).await.err().expect("tls should fail");
+    assert_eq!(err.code, "db");
+
+    let mut wrong_ca = profile.clone();
+    if let Some(files) = wrong_ca.ssl_files.as_mut() {
+        files.ca_path = Some(format!("{dir}/client-cert.pem"));
+    }
+    let err = db::build_pool(&wrong_ca, Some("rootpw")).await.err().expect("tls should fail");
+    assert_eq!(err.code, "db");
+    let _ = std::fs::remove_dir_all(&state.data_dir);
+}
+
+#[tokio::test]
+#[ignore]
+async fn smoke_tls_postgres_ca() {
+    let Some(dir) = tls_dir() else {
+        eprintln!("Set KEIZQ_TLS_DIR to the generated PKI directory to run the TLS tests.");
+        return;
+    };
+    let id = "smoke-tls-pg";
+    let mut profile = tls_profile(id, Dialect::Postgres, 15433, "postgres", SslMode::VerifyCa, &dir);
+    profile.ssl_files = Some(SslFiles {
+        ca_path: Some(format!("{dir}/ca.pem")),
+        client_cert_path: None,
+        client_key_path: None,
+    });
+    let state = tls_state(id).await;
+    state.profiles.upsert(profile.clone(), Some("rootpw")).expect("profile");
+
+    db::build_pool(&profile, Some("rootpw")).await.expect("verify-ca connects");
+
+    let mut verify_full = profile.clone();
+    verify_full.ssl = SslMode::VerifyFull;
+    db::build_pool(&verify_full, Some("rootpw")).await.expect("verify-full connects");
+
+    let mut wrong_ca = profile.clone();
+    if let Some(files) = wrong_ca.ssl_files.as_mut() {
+        files.ca_path = Some(format!("{dir}/server-cert.pem"));
+    }
+    let err = db::build_pool(&wrong_ca, Some("rootpw")).await.err().expect("tls should fail");
+    assert_eq!(err.code, "db");
     let _ = std::fs::remove_dir_all(&state.data_dir);
 }

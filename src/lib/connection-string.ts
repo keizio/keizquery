@@ -44,12 +44,15 @@ function sslMode(value: string): SslMode | null {
       return "prefer";
     case "require":
     case "required":
-    case "verify-ca":
-    case "verify_ca":
-    case "verify-full":
-    case "verify_identity":
     case "true":
       return "require";
+    case "verify-ca":
+    case "verify_ca":
+      return "verify-ca";
+    case "verify-full":
+    case "verify_identity":
+    case "verify-identity":
+      return "verify-full";
     default:
       return null;
   }

@@ -62,16 +62,33 @@ marked, never silently dropped.
 
 - A script is split on `;` with a tokenizer that respects quotes, `--`/`#`
   comments, block comments and PostgreSQL dollar quotes. Semicolons inside
-  strings do not split.
-- Statements run in order, autocommit, and the last result set is returned with
-  a per-statement notice line. There is no hidden transaction around a user's
-  script.
-- SELECT-like statements are fetched and capped (default 500, hard 5000) with a
-  truncation notice; DML uses `execute` so affected rows and last insert id are
-  real.
+  strings do not split. Splitting happens **before** parameter substitution, so a
+  rendered value that contains `;` cannot change the statement count.
+- Placeholders are scanned and substituted per dialect: `?` (MySQL/MariaDB),
+  `$1..$n` (PostgreSQL) and `:name` (both). `::` casts, `:=` assignments,
+  array slices and placeholders inside strings, comments or dollar quotes are
+  skipped. `?` is never a PostgreSQL placeholder, so jsonb `data ? 'key'`
+  keeps working. Positional and named values in one statement are refused.
+- Values are typed `Cell`s rendered by the same `literal()` function as writes;
+  numbers are validated and left unquoted, text is quoted and escaped, NULL
+  renders `NULL`.
+- Statements run in order, autocommit, one result set per attempted statement.
+  There is no hidden transaction around a user's script.
+- SELECT-like statements are fetched and capped (default 500, hard 5000, 20 000
+  rows across all sets) with a truncation flag and notice; DML uses `execute` so
+  affected rows and last insert id are real.
+- A failing statement stops the script; the command resolves with the sets
+  collected so far plus the failing statement index. Only pre-flight failures and
+  cancellation reject. The query tab renders one chip per statement and keeps the
+  failed one marked.
 - Grid reads are `SELECT * ... LIMIT/OFFSET` with a parameterless `COUNT(*)`
   for the total. Sorting and filters are built from quoted identifiers and
   escaped literals.
+- A result row can be edited as a form only when `query_target` proves one
+  join-free `SELECT` from one table, the target is a table with a primary key
+  present in the result, and the profile is writable. The form sends only changed
+  columns through `update_row`, keyed by the original primary key, and updates the
+  grid row in place; no transaction is opened and no full row is fetched.
 
 ## 5. Why values are rendered, not bound
 
@@ -119,6 +136,9 @@ real binds with per-column typing later without changing the contract.
   crate.
 - Documents are edited as relaxed JSON. Insert and replace preserve `_id`.
 - Index and collection management are explicit commands; no schema inference.
+- A `mongodb+srv://` URI is passed to the driver untouched: no port and no
+  endpoint rewrite. SRV cannot be tunnelled through SSH; the dialog and the
+  backend both refuse it rather than silently connecting around the tunnel.
 - SQL and Mongo share the tree, tabs and connection record but not the grid:
   documents have no columns.
 
@@ -129,23 +149,45 @@ Tauri `Channel`. For a connection profile the shell receives `MYSQL_PWD`,
 `PGHOST`/`PGUSER`/`PGPASSWORD`/`PGDATABASE`, or `MONGODB_URI`, so the installed
 CLI works without a password on the command line or in shell history.
 
-## 9. Known limits (deliberate)
+## 9. TLS
 
-- No SSH tunnel, TLS client certificates, or proxy support yet.
+`sslFiles` stores paths only — never a key or passphrase. `tls.rs` reads each
+file and refuses a missing, empty or wrong kind of PEM, and a client certificate
+without its key, with one `validation` message before saving, testing or
+connecting. Keys must be unencrypted PEM (rustls does not decrypt); a
+passphrase-protected key is refused with the `openssl pkcs8` conversion.
+
+`db.rs` applies the paths after both the parsed-URI and constructed-option
+branches, so profile paths override URI parameters (`sslrootcert`, `sslca`,
+`sslcert`, `sslkey`). `verify-ca` and `verify-full` are the only verifying
+modes: sqlx's `require` does not check the certificate on either engine, despite
+the libpq wording in its enum documentation. Through an SSH tunnel the peer is
+`127.0.0.1`, so `verify-full` needs a server certificate with
+`SAN IP:127.0.0.1`; `verify-ca` is the tunnel-safe mode.
+
+## 10. Known limits (deliberate)
+
+- No SSH agent forwarding, proxy support or TLS for MongoDB profiles.
+- No form view for tables, pivot or chart; **Edit row** exists only for
+  single-table, join-free query results with a primary key.
+- A `mongodb+srv://` profile cannot use an SSH tunnel; use `mongodb://host:port`.
 - No ER canvas, data sync, scheduler, user management, Excel/XML.
 - PostgreSQL arrays/composites and MySQL spatial values render as text/marked
   values rather than structured editors.
 - PostgreSQL backup/restore, schema compare and ER remain schema-scoped; a
   whole-database dump across every schema is not implemented.
-- Query results are buffered in memory, capped at 5000 rows.
+- Query results are buffered in memory, capped at 5000 rows per set and 20 000
+  rows across a script.
+- Encrypted client keys need conversion; no passphrase is stored.
 - Import creates text columns only when asked to infer a table.
 - The terminal is local, not a remote shell.
 
-## 10. Next phases
+## 11. Next phases
 
-1. SSH tunnel + TLS certificates (both are connection-string work, not UI work).
-2. Streaming results and cancellation tokens for long queries.
-3. Per-column typed binds for writes; drop literal rendering.
-4. ER canvas and forward engineering (reuses `build_ddl`).
-5. Query plan visualiser per dialect.
-6. Row-level diff/apply transactions (currently statement-per-change).
+1. Streaming results and cancellation tokens for long queries.
+2. Per-column typed binds for writes; drop literal rendering.
+3. Server monitor (process list, kill session, variables and status).
+4. Foreign-key editing in the designer.
+5. ER canvas and forward engineering (reuses `build_ddl`).
+6. Query plan visualiser per dialect.
+7. Row-level diff/apply transactions (currently statement-per-change).

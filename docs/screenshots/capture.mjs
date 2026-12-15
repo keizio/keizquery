@@ -4,7 +4,7 @@
  *   pnpm screenshots
  *
  * The script serves the built `dist/`, injects `mock-ipc.js` before the app
- * bundle starts, drives the UI with Playwright and writes six PNGs next to this
+ * bundle starts, drives the UI with Playwright and writes seven PNGs next to this
  * file. It never opens a database connection and never needs Docker.
  */
 import { createServer } from "node:http";
@@ -124,7 +124,10 @@ const sql = `select country,
        count(*) filter (where day >= current_date - 30) as recent_days
 from analytics.daily_revenue
 group by country
-order by net_revenue desc;`;
+order by net_revenue desc;
+
+select count(*) as revenue_rows
+from analytics.daily_revenue;`;
 
 const server = await serve();
 const browser = await chromium.launch({ headless: true });
@@ -164,6 +167,25 @@ try {
     await page.getByRole("button", { name: "Run all", exact: true }).click();
     await page.getByText("United States", { exact: true }).waitFor({ state: "visible" });
     await shoot(page, "query");
+    await page.close();
+  }
+
+  {
+    const page = await pageFor(context);
+    await connect(page, "Production analytics", "appdb");
+    await expandDatabase(page, "appdb");
+    await expandSchema(page, "appdb", "analytics");
+    await newQueryFromSchema(page, "appdb", "analytics");
+    await page.locator(".cm-content").click();
+    await page.keyboard.press("ControlOrMeta+A");
+    await page.keyboard.type("select * from analytics.daily_revenue;", { delay: 0 });
+    await page.keyboard.press("Escape");
+    await page.getByRole("button", { name: "Run all", exact: true }).click();
+    await page.getByText("60790.00", { exact: true }).waitFor({ state: "visible" });
+    await page.waitForTimeout(300);
+    await menu(page, page.getByRole("cell", { name: "US", exact: true }), "Edit row");
+    await page.getByText("Edit row", { exact: true }).waitFor({ state: "visible" });
+    await shoot(page, "form");
     await page.close();
   }
 

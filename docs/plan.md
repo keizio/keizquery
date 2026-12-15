@@ -38,7 +38,16 @@ as open work, not claimed.
 
 ## Deliberate scope limits
 
-- No SSH tunnel, XML/Excel, ER canvas, data sync, scheduler, user management.
+- No HTTP tunnel/proxy, XML/Excel outside transfer, ER canvas, data sync,
+  scheduler, or user management.
+- SSH tunnels do not use ssh-agent or `~/.ssh/config`; host keys are pinned on
+  first use.
+- `mongodb+srv://` cannot use an SSH tunnel; a tunnel needs `mongodb://host:port`.
+- TLS client keys must be unencrypted PEM; no passphrase is stored.
+- Query parameters render typed values through the one escaper; there is no raw
+  SQL escape hatch.
+- No form view for tables, pivot or chart; **Edit row** exists only for
+  single-table, join-free query results with a primary key.
 - PostgreSQL browsers every accessible database: `connection → database → schema
   → objects`, with a lazy pool per database and `search_path` set per execution.
 - Table designer alters columns/indexes only; FKs are shown, not edited.

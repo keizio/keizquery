@@ -36,11 +36,34 @@ pub enum SslMode {
     Disable,
     Prefer,
     Require,
+    #[serde(rename = "verify-ca")]
+    VerifyCa,
+    #[serde(rename = "verify-full")]
+    VerifyFull,
 }
 
 impl Default for SslMode {
     fn default() -> Self {
         SslMode::Prefer
+    }
+}
+
+/// Paths to the PEM files used for TLS verification and client authentication.
+/// Only paths are stored; keys must be unencrypted and no passphrase is saved.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SslFiles {
+    #[serde(default)]
+    pub ca_path: Option<String>,
+    #[serde(default)]
+    pub client_cert_path: Option<String>,
+    #[serde(default)]
+    pub client_key_path: Option<String>,
+}
+
+impl SslFiles {
+    pub fn is_empty(&self) -> bool {
+        self.ca_path.is_none() && self.client_cert_path.is_none() && self.client_key_path.is_none()
     }
 }
 
@@ -84,8 +107,7 @@ impl SshConfig {
 
     pub fn remote_port(&self, profile: &ConnectionProfile) -> u16 {
         self.remote_port.filter(|port| *port > 0).unwrap_or(profile.port)
-    }
-}
+    }}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -98,6 +120,8 @@ pub struct ConnectionProfile {
     pub username: String,
     pub database: Option<String>,
     pub ssl: SslMode,
+    #[serde(default)]
+    pub ssl_files: Option<SslFiles>,
     pub color: Option<String>,
     pub read_only: bool,
     pub created_at: String,
@@ -120,6 +144,8 @@ pub struct ConnectionInput {
     pub password: Option<String>,
     pub database: Option<String>,
     pub ssl: Option<SslMode>,
+    #[serde(default)]
+    pub ssl_files: Option<SslFiles>,
     pub color: Option<String>,
     pub read_only: Option<bool>,
     /// Optional URI. Its scheme selects the dialect and its host, port, user and
@@ -183,6 +209,76 @@ pub struct ResultColumn {
     pub type_name: String,
 }
 
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct QueryParams {
+    #[serde(default)]
+    pub positional: Vec<Cell>,
+    #[serde(default)]
+    pub named: std::collections::BTreeMap<String, Cell>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueryParameters {
+    /// Highest positional index used by the script, 0 when it uses none.
+    pub positional: usize,
+    /// Unique `:name` placeholders, in first-appearance order.
+    pub named: Vec<String>,
+    /// Positional and named placeholders in the same statement.
+    pub mixed: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueryTarget {
+    pub database: String,
+    pub schema: String,
+    pub table: String,
+    /// Source columns in select-list order; `None` for `SELECT *`.
+    pub columns: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueryError {
+    pub index: usize,
+    pub code: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResultSet {
+    pub index: usize,
+    pub sql: String,
+    pub columns: Vec<ResultColumn>,
+    pub rows: Vec<Vec<Cell>>,
+    pub row_count: usize,
+    pub affected_rows: u64,
+    pub last_insert_id: Option<String>,
+    pub duration_ms: u64,
+    pub truncated: bool,
+    pub error: Option<QueryError>,
+}
+
+impl ResultSet {
+    pub fn empty(index: usize, sql: String) -> Self {
+        Self {
+            index,
+            sql,
+            columns: vec![],
+            rows: vec![],
+            row_count: 0,
+            affected_rows: 0,
+            last_insert_id: None,
+            duration_ms: 0,
+            truncated: false,
+            error: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QueryResult {
@@ -194,6 +290,8 @@ pub struct QueryResult {
     pub duration_ms: u64,
     pub statements: usize,
     pub notices: Vec<String>,
+    pub results: Vec<ResultSet>,
+    pub error: Option<QueryError>,
 }
 
 impl QueryResult {
@@ -207,6 +305,8 @@ impl QueryResult {
             duration_ms: 0,
             statements: 0,
             notices: vec![],
+            results: vec![],
+            error: None,
         }
     }
 }

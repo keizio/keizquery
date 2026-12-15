@@ -16,6 +16,148 @@ Time box: one session. This is a prototype, not a production release.
 | 2 | MongoDB live: insert, find/filter/sort, update, delete, indexes, drop | **Pass** |
 | 3 | Desktop window completes one query end-to-end | **Pass** — connected "Demo MySQL" (127.0.0.1:13306), expanded `keizdb`, opened `keiz_demo` (3 rows in the grid at 23 ms), ran `SELECT name, qty FROM keiz_demo ORDER BY qty DESC` in a Query tab; result 3 rows in 2 ms. |
 
+## Increment: Edit row and `mongodb+srv://` endpoint (15 Dec)
+
+Two changes: the **Edit row** form for single-table, join-free query results, and
+the `mongodb+srv://` regression where the driver received a `:27017` port.
+
+```bash
+pnpm build
+# exit 0; one >500 kB chunk warning
+
+cd src-tauri && cargo test --lib
+# 85 passed, 0 failed, 16 ignored (includes 9 qtarget parser tests,
+# 3 mongo_endpoint/is_srv tests and the existing suite)
+
+cd src-tauri && cargo test --lib smoke -- --ignored --nocapture
+# 15 passed, 0 failed. The two TLS tests print the KEIZQ_TLS_DIR hint and pass
+# without running; the other 13 exercise MySQL, MariaDB, PostgreSQL, Mongo,
+# transfer, database admin, cancellation, parameters and result sets.
+
+pnpm screenshots
+# seven PNGs regenerated; form.png reviewed
+```
+
+What the tests assert:
+
+- `query_target` accepts `SELECT *`, plain/qualified/aliased columns, quoted
+  identifiers, schema/database-qualified tables and `WHERE/ORDER/LIMIT/OFFSET`;
+  it refuses joins at any depth, `GROUP BY`, `DISTINCT`, unions, derived tables,
+  comma lists, expressions/aggregates/casts, `FOR UPDATE`, `INTO`, `ONLY`,
+  three-part names, duplicate columns and multiple statements.
+- `mongo_endpoint` keeps non-SRV endpoints, returns `None` for a direct SRV
+  connection, and refuses a tunnel endpoint with `validation`; `mongo_uri` on an SRV
+  profile starts with `mongodb+srv://` and contains no `:27017`; `is_srv` matches
+  case-insensitively.
+- The form itself is captured from the real UI with the deterministic mock; the
+  dialog shows every result column, the read-only PK and typed inputs.
+
+The existing `smoke_mysql` test now creates and drops its own `keiz_demo` fixture;
+it previously depended on a table left over from an earlier manual run.
+
+Not verified in this increment:
+
+- A live `mongodb+srv://` connection (needs Atlas/cluster DNS and TLS); only the
+  endpoint/URI construction is unit-tested.
+- Desktop interaction for the form: typing, `Set NULL`, keyboard focus and the
+  `affectedRows == 0` race. The write path is the already-tested `update_row`.
+- Wide-table scrolling and the hidden menu item for views/joins/no-PK were reviewed
+  in code and screenshots, not driven by automated UI tests.
+- MongoDB document editing is unchanged (existing JSON editor).
+
+## Increment: query parameters, result sets and TLS (14 Dec)
+
+Three contract additions shipped together: typed query parameters, one result set
+per statement, and TLS client certificates (`verify-ca` / `verify-full`).
+
+```bash
+pnpm build
+# exit 0 (tsc + vite); one >500 kB chunk warning
+
+cd src-tauri && cargo test --lib
+# 72 passed, 0 failed, 16 ignored
+
+# MySQL and PostgreSQL demo containers from the README quick start, plus:
+docker run -d --name keizq-mysql-tls -e MYSQL_ROOT_PASSWORD=rootpw \
+  -e MYSQL_DATABASE=keizdb -p 13406:3306 -v /tmp/keizq-tls:/certs \
+  mysql:8.4 --ssl-ca=/certs/ca.pem --ssl-cert=/certs/server-cert.pem \
+  --ssl-key=/certs/server-key.pem
+docker exec keizq-mysql-tls mysql -uroot -prootpw \
+  -e "CREATE USER 'keizq_tls'@'%' IDENTIFIED BY 'rootpw' REQUIRE X509"
+docker exec keizq-mysql-tls mysql -uroot -prootpw \
+  -e "GRANT ALL ON keizdb.* TO 'keizq_tls'@'%'"
+docker run -d --name keizq-pg-tls -e POSTGRES_PASSWORD=rootpw \
+  -e POSTGRES_DB=keizdb -p 15433:5432 -v /tmp/keizq-tls:/certs:ro \
+  postgres:16 /bin/sh -c 'mkdir -p /var/lib/postgresql/certs &&
+  cp /certs/ca.pem /certs/server-cert.pem /certs/server-key.pem \
+  /var/lib/postgresql/certs/ &&
+  chown postgres:postgres /var/lib/postgresql/certs/* &&
+  chmod 600 /var/lib/postgresql/certs/server-key.pem &&
+  exec docker-entrypoint.sh postgres -c ssl=on
+  -c ssl_cert_file=/var/lib/postgresql/certs/server-cert.pem
+  -c ssl_key_file=/var/lib/postgresql/certs/server-key.pem
+  -c ssl_ca_file=/var/lib/postgresql/certs/ca.pem'
+
+KEIZQ_TLS_DIR=/tmp/keizq-tls cargo test --lib smoke_script_multi_results -- --ignored --nocapture
+# smoke_script_multi_results_mysql ... ok
+# smoke_script_multi_results_postgres ... ok
+
+cargo test --lib smoke_query_params -- --ignored --nocapture
+# smoke_query_params_mysql ... ok
+# smoke_query_params_postgres ... ok
+
+KEIZQ_TLS_DIR=/tmp/keizq-tls cargo test --lib smoke_tls -- --ignored --nocapture
+# smoke_tls_mysql ... ok
+# smoke_tls_postgres_ca ... ok
+```
+
+The TLS PKI recipe used for those two tests (throwaway files only):
+
+```bash
+TLS=/tmp/keizq-tls; mkdir -p "$TLS"; cd "$TLS"
+openssl req -x509 -newkey rsa:2048 -nodes -keyout ca-key.pem -out ca.pem \
+  -days 2 -subj "/CN=keizquery test CA" \
+  -addext "basicConstraints=critical,CA:TRUE" \
+  -addext "keyUsage=critical,keyCertSign,cRLSign"
+for n in server client; do
+  openssl req -newkey rsa:2048 -nodes -keyout "$n-key.pem" -out "$n.csr" \
+    -subj "/CN=keizquery-$n"
+done
+printf "basicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1,DNS:localhost\n" > server.ext
+printf "basicConstraints=CA:FALSE\nextendedKeyUsage=clientAuth\n" > client.ext
+openssl x509 -req -in server.csr -CA ca.pem -CAkey ca-key.pem -CAcreateserial \
+  -out server-cert.pem -days 2 -extfile server.ext
+openssl x509 -req -in client.csr -CA ca.pem -CAkey ca-key.pem -CAcreateserial \
+  -out client-cert.pem -days 2 -extfile client.ext
+chmod 644 ./*.pem
+```
+
+What the six new tests assert:
+
+- `smoke_script_multi_results_*`: `SELECT 1 AS a; SELECT 2 AS b` returns two
+  sets, the top-level mirror is the second, no per-statement notices; the missing
+  table variant resolves with the first set and `error.index == 2`, code `db`.
+- `smoke_query_params_*`: `?`/`$1` and `:name` bind typed values, the scanner
+  reports `positional`, `named` and `mixed`, a missing value is refused with
+  `validation`, and PostgreSQL `jsonb ? 'key'` still runs.
+- `smoke_tls_mysql`: `verify-full` and `verify-ca` connect with the CA and a
+  `REQUIRE X509` client certificate; no client certificate is refused; a wrong CA
+  is refused.
+- `smoke_tls_postgres_ca`: `verify-ca` and `verify-full` connect against the
+  TLS-enabled server whose certificate has `SAN IP:127.0.0.1`; a wrong CA is
+  refused.
+
+Not verified in this increment:
+
+- PostgreSQL client-certificate authentication (`hostssl ... cert` in `pg_hba.conf`)
+  is documented as a manual recipe only; it needs a custom server configuration.
+- `ssh-agent` and `~/.ssh/config` remain unimplemented.
+- The parameter form's behaviour was checked in the screenshot harness only, not
+  driven by a desktop UI test; Rust scans, substitutes and refuses missing values
+  in unit and live tests.
+- `docs/screenshots/query.png` was regenerated with a two-statement script so the
+  chip bar is visible; the other five PNGs were re-captured unchanged.
+
 ## Live desktop checks (28 Nov)
 
 - Connection dialog: Test connection returned "Connected in 32 ms · 8.4.13 · 5 databases visible"; Add saved it to the keychain.

@@ -305,8 +305,10 @@
     };
   }
 
-  function revenueResult() {
+  function revenueSet(index) {
     return {
+      index,
+      sql: "select country, sum(net_revenue) as net_revenue from analytics.daily_revenue group by country",
       columns: [
         { name: "country", typeName: "varchar" },
         { name: "net_revenue", typeName: "numeric" },
@@ -323,9 +325,73 @@
       rowCount: 6,
       affectedRows: 0,
       lastInsertId: null,
-      durationMs: 18,
-      statements: 1,
+      durationMs: 16,
+      truncated: false,
+      error: null,
+    };
+  }
+
+  function countSet(index) {
+    return {
+      index,
+      sql: "select count(*) as revenue_rows from analytics.daily_revenue",
+      columns: [{ name: "revenue_rows", typeName: "int8" }],
+      rows: [[integer(12480)]],
+      rowCount: 1,
+      affectedRows: 0,
+      lastInsertId: null,
+      durationMs: 2,
+      truncated: false,
+      error: null,
+    };
+  }
+
+  function tableSet(index) {
+    return {
+      index,
+      sql: "select * from analytics.daily_revenue",
+      columns: [
+        { name: "id", typeName: "int4" },
+        { name: "day", typeName: "date" },
+        { name: "country", typeName: "varchar(2)" },
+        { name: "gross_revenue", typeName: "numeric(12,2)" },
+        { name: "refunds", typeName: "numeric(12,2)" },
+        { name: "net_revenue", typeName: "numeric(12,2)" },
+        { name: "orders", typeName: "int4" },
+      ],
+      rows: [
+        [
+          integer(1),
+          text("2026-11-30"),
+          text("US"),
+          decimal("64000.00"),
+          decimal("3210.00"),
+          decimal("60790.00"),
+          integer(184),
+        ],
+      ],
+      rowCount: 1,
+      affectedRows: 0,
+      lastInsertId: null,
+      durationMs: 9,
+      truncated: false,
+      error: null,
+    };
+  }
+
+  function resultOf(sets) {
+    const last = sets[sets.length - 1];
+    return {
+      columns: last.columns,
+      rows: last.rows,
+      rowCount: last.rowCount,
+      affectedRows: last.affectedRows,
+      lastInsertId: last.lastInsertId,
+      durationMs: sets.reduce((total, set) => total + set.durationMs, 0),
+      statements: sets.length,
       notices: [],
+      results: sets,
+      error: null,
     };
   }
 
@@ -475,18 +541,58 @@
         return genericRows(args.table);
       }
 
+      case "query_target": {
+        const statement = String(args.sql ?? "").toLowerCase();
+        if (
+          statement.includes("join") ||
+          statement.includes("group by") ||
+          statement.includes("distinct") ||
+          statement.includes("union") ||
+          !statement.includes("from")
+        ) {
+          return null;
+        }
+        if (statement.includes("select * from analytics.daily_revenue")) {
+          return {
+            database: "appdb",
+            schema: "analytics",
+            table: "daily_revenue",
+            columns: null,
+          };
+        }
+        return null;
+      }
+
       case "execute_query": {
-        if (String(args.sql).toLowerCase().includes("daily_revenue")) return revenueResult();
-        return {
-          columns: [{ name: "?column?", typeName: "int4" }],
-          rows: [[integer(1)]],
-          rowCount: 1,
-          affectedRows: 0,
-          lastInsertId: null,
-          durationMs: 2,
-          statements: 1,
-          notices: [],
-        };
+        const statement = String(args.sql ?? "");
+        if (statement.toLowerCase().includes("select * from analytics.daily_revenue")) {
+          return resultOf([tableSet(1)]);
+        }
+        if (statement.toLowerCase().includes("daily_revenue")) {
+          return resultOf([revenueSet(1), countSet(2)]);
+        }
+        return resultOf([
+          {
+            index: 1,
+            sql: statement,
+            columns: [{ name: "?column?", typeName: "int4" }],
+            rows: [[integer(1)]],
+            rowCount: 1,
+            affectedRows: 0,
+            lastInsertId: null,
+            durationMs: 2,
+            truncated: false,
+            error: null,
+          },
+        ]);
+      }
+
+      case "scan_query_parameters": {
+        const statement = String(args.sql ?? "");
+        if (statement.includes("$1") || statement.includes("?")) {
+          return { positional: 1, named: [], mixed: false };
+        }
+        return { positional: 0, named: [], mixed: false };
       }
 
       case "preview_table_design":

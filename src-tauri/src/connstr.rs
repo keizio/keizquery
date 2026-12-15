@@ -6,7 +6,7 @@
 //! resolves the SRV/TXT records itself.
 
 use crate::error::{AppError, AppResult};
-use crate::types::{ConnectionInput, Dialect, SslMode};
+use crate::types::{ConnectionInput, ConnectionProfile, Dialect, SslMode};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Parsed {
@@ -163,8 +163,9 @@ fn ssl_mode(value: &str) -> Option<SslMode> {
     match value.to_ascii_lowercase().as_str() {
         "disable" | "disabled" | "false" => Some(SslMode::Disable),
         "allow" | "prefer" | "preferred" => Some(SslMode::Prefer),
-        "require" | "required" | "verify-ca" | "verify-full" | "verify_ca"
-        | "verify_identity" | "true" => Some(SslMode::Require),
+        "require" | "required" | "true" => Some(SslMode::Require),
+        "verify-ca" | "verify_ca" => Some(SslMode::VerifyCa),
+        "verify-full" | "verify_identity" | "verify-identity" => Some(SslMode::VerifyFull),
         _ => None,
     }
 }
@@ -278,6 +279,23 @@ pub fn normalize_input(mut input: ConnectionInput) -> AppResult<(ConnectionInput
     Ok((input, password))
 }
 
+fn srv_uri(uri: &str) -> bool {
+    uri.trim_start()
+        .to_ascii_lowercase()
+        .starts_with("mongodb+srv:")
+}
+
+/// True when the profile keeps a `mongodb+srv://` URI. That URI reaches the
+/// driver unchanged; the profile port (27017 after parsing) is display-only and
+/// must never be appended, or the driver rejects it.
+pub fn is_srv(profile: &ConnectionProfile) -> bool {
+    profile.dialect == Dialect::Mongodb
+        && profile
+            .connection_string
+            .as_deref()
+            .is_some_and(srv_uri)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -293,6 +311,7 @@ mod tests {
             password: None,
             database: None,
             ssl: None,
+            ssl_files: None,
             color: None,
             read_only: None,
             connection_string: Some(uri.into()),
@@ -421,5 +440,33 @@ mod tests {
         let parsed = parse(&full).unwrap();
         assert_eq!(parsed.password.as_deref(), Some("p@ss word"));
         assert_eq!(parsed.sanitized, uri);
+    }
+
+    #[test]
+    fn verify_modes_are_not_collapsed_into_require() {
+        assert_eq!(
+            parse("postgres://u@h/db?sslmode=verify-ca").unwrap().ssl,
+            Some(SslMode::VerifyCa)
+        );
+        assert_eq!(
+            parse("postgres://u@h/db?sslmode=verify-full").unwrap().ssl,
+            Some(SslMode::VerifyFull)
+        );
+        assert_eq!(
+            parse("mysql://u@h/db?ssl-mode=VERIFY_CA").unwrap().ssl,
+            Some(SslMode::VerifyCa)
+        );
+        assert_eq!(
+            parse("mysql://u@h/db?ssl-mode=verify_identity").unwrap().ssl,
+            Some(SslMode::VerifyFull)
+        );
+    }
+
+    #[test]
+    fn detects_srv_uris_case_insensitively() {
+        assert!(srv_uri("mongodb+srv://u@cluster.example.net/db"));
+        assert!(srv_uri("  MONGODB+SRV://u@cluster.example.net/db"));
+        assert!(!srv_uri("mongodb://u@host:27017/db"));
+        assert!(!srv_uri(""));
     }
 }

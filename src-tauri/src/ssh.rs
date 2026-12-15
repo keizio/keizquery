@@ -210,6 +210,11 @@ pub(crate) async fn open_tunnel(
     ssh_password: Option<&str>,
     passphrase: Option<&str>,
 ) -> AppResult<TunnelEntry> {
+    if profile.dialect == crate::types::Dialect::Mongodb && crate::connstr::is_srv(profile) {
+        return Err(AppError::validation(
+            "A mongodb+srv:// connection cannot use an SSH tunnel; use mongodb:// with the host and port.",
+        ));
+    }
     let config = profile
         .ssh
         .as_ref()
@@ -352,6 +357,7 @@ mod tests {
             username: "root".into(),
             database: None,
             ssl: crate::types::SslMode::Prefer,
+            ssl_files: None,
             color: None,
             read_only: false,
             created_at: String::new(),

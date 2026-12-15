@@ -56,6 +56,32 @@ the server session, save history and snippets. Results decode into typed cells
 rather than strings, so decimals stay exact and `NULL` never becomes an empty
 string.
 
+### Query parameters, result sets and TLS
+
+A script with `?` (MySQL/MariaDB), `$1..$n` (PostgreSQL) or `:name` prompts for
+typed values before it runs — text, number, boolean or `NULL` — and renders them
+through the same escaping as every write. A script that returns several result
+sets shows a chip per statement with its row or affected count; a statement that
+fails keeps the sets before it and is marked in the bar.
+
+SQL profiles can verify the server and present a client certificate: set
+`verify-ca` or `verify-full` and point **TLS certificates** at a PEM CA, client
+certificate and unencrypted client key. Paths are stored, never the key or a
+passphrase.
+
+### Edit a result row as a form
+
+<a href="docs/screenshots/form.png">
+  <img src="docs/screenshots/form.png" alt="Edit row form for a single-table PostgreSQL query result with a read-only primary key" width="100%">
+</a>
+
+Right-click a result cell from a single-table, join-free `SELECT` and choose
+**Edit row**. Every result column appears as a typed field; the primary key stays
+read-only, `NULL` has its own toggle and binary values are read-only. **Save**
+sends only the fields you changed, keyed by the primary key, and updates that row
+in the grid in place. The item is hidden for joins, views, tables without a
+primary key and read-only profiles.
+
 ### Editable data grid
 
 <a href="docs/screenshots/data-grid.png">
@@ -114,9 +140,13 @@ be created, renamed or dropped from the tree.
 
 | Area | MySQL / MariaDB | PostgreSQL | MongoDB |
 |---|---|---|---|
-| Connections | host/port, SSL, SSH | host/port, SSL, SSH, URI | URI, SRV, SSH |
+| Connections | host/port, SSL, SSH | host/port, SSL, SSH, URI | URI, SRV; no SRV + SSH |
 | Object tree | database → tables/views | database → schema → tables/views | database → collections |
 | SQL editor | ✓ | ✓ schema-aware | — |
+| Query parameters | `?` and `:name` | `$n` and `:name` | — |
+| Result sets | one per statement | one per statement | — |
+| Row form editor | single-table `SELECT` | single-table `SELECT` | document JSON editor |
+| TLS certificates | CA + client cert | CA + client cert | URI `tls` only |
 | Typed data grid | ✓ staged edits | ✓ staged edits | document grid |
 | Table designer | ✓ | ✓ | index manager |
 | Import/export | CSV/JSON/SQL/XLSX/XML | CSV/JSON/SQL/XLSX/XML | JSON/CSV + mongosh scripts |
@@ -216,6 +246,8 @@ docker run -d --name keizq-mongo -p 17017:27017 mongo:7
    **New query**.
 4. Run a query with <kbd>⌘↵</kbd>; select part of it and press
    <kbd>⇧⌘↵</kbd> to run the selection only.
+5. Put `?` (MySQL/MariaDB) or `$1` (PostgreSQL) in the SQL and run it once: a
+   parameter form asks for typed values. The **Parameters** button reopens it.
 
 ```sql
 select country,
@@ -224,11 +256,14 @@ select country,
 from analytics.daily_revenue
 group by country
 order by net_revenue desc;
+
+select count(*) as revenue_rows
+from analytics.daily_revenue;
 ```
 
-5. Right-click a table and choose **Design table** to change columns or indexes,
+6. Right-click a table and choose **Design table** to change columns or indexes,
    or a schema and **Show relationships** for the ER diagram.
-6. Open the terminal with <kbd>⌘J</kbd>; it exports the active connection as
+7. Open the terminal with <kbd>⌘J</kbd>; it exports the active connection as
    `MYSQL_PWD`, `PG*` or `MONGODB_URI` and never prints the password.
 
 ## Keyboard shortcuts
@@ -247,8 +282,15 @@ order by net_revenue desc;
 - Passwords live only in the OS keychain; `connections.json` stores no secret.
   A pasted URI is stored with its password removed.
 - The renderer never opens sockets; all database and filesystem access is in Rust.
-- SSL modes are `disable`, `prefer` and `require`; PostgreSQL and MySQL use the
-  native drivers. TLS client certificates are not implemented.
+- SSL modes are `disable`, `prefer`, `require`, `verify-ca` and `verify-full`.
+  `verify-ca`/`verify-full` are the only modes that check the certificate;
+  sqlx's `require` does not, despite its libpq-style name. CA and client
+  certificate/key are PEM **paths**; keys must be unencrypted and no passphrase
+  is stored. Behind an SSH tunnel the TLS peer is `127.0.0.1`, so `verify-full`
+  needs a server certificate with `SAN IP:127.0.0.1` — use `verify-ca` there.
+- Query parameter values are typed and rendered by the same escaping function as
+  writes; there is no raw SQL escape hatch. A rendered value can never change the
+  statement count because splitting happens first.
 - SSH tunnels use host-key trust on first use; there is no `ssh-agent` or
   `~/.ssh/config` integration.
 - Identifiers are quoted per dialect and values pass through one unit-tested escaping
@@ -286,9 +328,16 @@ cd src-tauri
 cargo test --lib smoke -- --ignored --nocapture
 ```
 
+The TLS smoke tests need the throwaway PKI recipe in
+[docs/verification.md](docs/verification.md): it generates a CA, a server
+certificate with `SAN IP:127.0.0.1` and a client certificate, starts MySQL and
+PostgreSQL TLS containers on ports 13406/15433, and runs with
+`KEIZQ_TLS_DIR=/tmp/keizq-tls`.
+
 The suite creates and drops its own objects and checks typed decoding, paging,
-CRUD, DDL create/alter, introspection, multi-database PostgreSQL browsing and
-the read-only guard.
+CRUD, DDL create/alter, introspection, multi-database PostgreSQL browsing, the
+read-only guard, parameters, several result sets, partial script failure and TLS
+verification with a client certificate.
 
 Regenerate the README screenshots:
 
@@ -303,12 +352,16 @@ See [docs/screenshots/README.md](docs/screenshots/README.md).
 
 These are real limits of 0.1.0, not a wish list:
 
-- No TLS client certificates.
 - No `ssh-agent` or `~/.ssh/config`; SSH is password or key file with TOFU host
   keys.
-- The SQL editor runs multiple statements but only returns the last result set.
-- No bound-parameter prompt for `?` or `$1`.
-- No server monitor, visual explain tree or form/pivot/chart view.
+- A client key must be unencrypted PEM; no passphrase is stored.
+- A `mongodb+srv://` URI cannot use an SSH tunnel; use `mongodb://host:port` for a
+  tunnel.
+- Query positional values are bound per statement; a `?`/`$n` prompt asks once
+  and remembers values for the open tab only.
+- No form view for tables, no pivot and no chart; the **Edit row** form exists only
+  for single-table, join-free query results with a primary key.
+- No server monitor or visual explain tree.
 - The table designer edits columns and indexes; foreign-key editing is read-only.
 - PostgreSQL backup/restore, schema compare and ER are schema-scoped. A whole
   database dump across every schema is not implemented.

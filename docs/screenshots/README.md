@@ -24,6 +24,7 @@ opens a socket to a database.
 |---|---|---|
 | `overview.png` | PostgreSQL `Production analytics → appdb → analytics` tree and the empty-document welcome | four demo connections; three connected |
 | `query.png` | schema-aware SQL editor and typed result grid | revenue by country in `appdb.analytics` |
+| `form.png` | **Edit row** form for one result row, PK read-only | `appdb.analytics.daily_revenue`, first row |
 | `data-grid.png` | editable table grid | `appdb.public.customers`, eight demo rows |
 | `designer.png` | table designer with SQL preview | `appdb.analytics.daily_revenue` |
 | `er-diagram.png` | read-only relationship diagram | `appdb.analytics` graph |
@@ -39,7 +40,7 @@ numbers). It is never a copy of a real customer, table or query.
 
 1. Update the real Rust command or TypeScript type first.
 2. Update `mock-ipc.js` in the same change.
-3. Run `pnpm screenshots` and review the six images.
+3. Run `pnpm screenshots` and review the seven images.
 4. Commit the PNGs with the code change so the README never points at a stale UI.
 
 The mock is only imported by `capture.mjs`; the application bundle does not

@@ -12,10 +12,6 @@ use crate::profiles;
 use crate::state::AppState;
 use crate::types::*;
 
-const HARD_ROW_CAP: usize = 50_000;
-
-// ---------------------------------------------------------------- identifiers
-
 pub fn quote_ident(dialect: Dialect, name: &str) -> String {
     match dialect {
         Dialect::Mysql | Dialect::Mariadb => format!("`{}`", name.replace('`', "``")),
@@ -237,6 +233,283 @@ pub fn looks_write(sql: &str) -> bool {
         }
     }
     false
+}
+
+// ---------------------------------------------------------------- parameters
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Placeholder {
+    Question,
+    Dollar(usize),
+    Named(String),
+}
+
+#[derive(Debug, Clone)]
+struct Token {
+    start: usize,
+    end: usize,
+    placeholder: Placeholder,
+}
+
+fn is_ident_start(c: char) -> bool {
+    c.is_ascii_alphabetic() || c == '_'
+}
+
+fn is_ident_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+fn skip_line(text: &str, start: usize) -> usize {
+    match text[start..].find('\n') {
+        Some(index) => start + index + 1,
+        None => text.len(),
+    }
+}
+
+fn skip_block(text: &str, start: usize) -> usize {
+    match text[start + 2..].find("*/") {
+        Some(index) => start + 2 + index + 2,
+        None => text.len(),
+    }
+}
+
+fn skip_quoted(text: &str, start: usize, quote: char) -> usize {
+    let mut i = start + quote.len_utf8();
+    while i < text.len() {
+        let ch = text[i..].chars().next().unwrap_or(' ');
+        i += ch.len_utf8();
+        if ch == '\\' && quote != '`' {
+            if let Some(next) = text[i..].chars().next() {
+                i += next.len_utf8();
+            }
+        } else if ch == quote {
+            if text[i..].starts_with(quote) {
+                i += quote.len_utf8();
+            } else {
+                return i;
+            }
+        }
+    }
+    i
+}
+
+fn dollar_quote(text: &str, start: usize) -> Option<usize> {
+    let rest = &text[start + 1..];
+    let mut tag_end = None;
+    for (index, ch) in rest.char_indices() {
+        if ch == '$' {
+            tag_end = Some(index);
+            break;
+        }
+        if !is_ident_char(ch) {
+            return None;
+        }
+    }
+    let tag_end = tag_end?;
+    let closing = format!("${}$", &rest[..tag_end]);
+    let body_start = start + 1 + tag_end + 1;
+    Some(match text[body_start..].find(&closing) {
+        Some(index) => body_start + index + closing.len(),
+        None => text.len(),
+    })
+}
+
+fn scan_tokens(dialect: Dialect, text: &str) -> Vec<Token> {
+    let mut tokens = Vec::new();
+    let mut i = 0usize;
+    let mut brackets = 0usize;
+    while i < text.len() {
+        let ch = match text[i..].chars().next() {
+            Some(ch) => ch,
+            None => break,
+        };
+        let len = ch.len_utf8();
+        match ch {
+            '\'' | '"' | '`' => i = skip_quoted(text, i, ch),
+            '-' if text[i..].starts_with("--") => i = skip_line(text, i),
+            '#' => i = skip_line(text, i),
+            '/' if text[i..].starts_with("/*") => i = skip_block(text, i),
+            '$' if dialect == Dialect::Postgres => {
+                let digits = text[i + 1..]
+                    .find(|c: char| !c.is_ascii_digit())
+                    .unwrap_or(text.len() - i - 1);
+                if digits > 0 {
+                    let number = text[i + 1..i + 1 + digits].parse::<usize>().unwrap_or(0);
+                    if number > 0 {
+                        tokens.push(Token {
+                            start: i,
+                            end: i + 1 + digits,
+                            placeholder: Placeholder::Dollar(number),
+                        });
+                    }
+                    i += 1 + digits;
+                } else if let Some(end) = dollar_quote(text, i) {
+                    i = end;
+                } else {
+                    i += len;
+                }
+            }
+            '?' if dialect != Dialect::Postgres => {
+                tokens.push(Token {
+                    start: i,
+                    end: i + 1,
+                    placeholder: Placeholder::Question,
+                });
+                i += 1;
+            }
+            ':' => {
+                let next = text[i + 1..].chars().next();
+                match next {
+                    Some(':') | Some('=') => {
+                        i += 1 + next.map(|c| c.len_utf8()).unwrap_or(0);
+                    }
+                    Some(name) if is_ident_start(name) && brackets == 0 => {
+                        let mut end = i + 1;
+                        while end < text.len() {
+                            match text[end..].chars().next() {
+                                Some(c) if is_ident_char(c) => end += c.len_utf8(),
+                                _ => break,
+                            }
+                        }
+                        tokens.push(Token {
+                            start: i,
+                            end,
+                            placeholder: Placeholder::Named(text[i + 1..end].to_string()),
+                        });
+                        i = end;
+                    }
+                    _ => i += len,
+                }
+            }
+            '[' => {
+                brackets += 1;
+                i += len;
+            }
+            ']' => {
+                brackets = brackets.saturating_sub(1);
+                i += len;
+            }
+            _ => i += len,
+        }
+    }
+    tokens
+}
+
+/// Report the placeholders of a script without touching a database. The script is
+/// split exactly like execution, then each statement is scanned while skipping
+/// strings, comments, dollar quotes, casts and array slices.
+pub fn scan_parameters(dialect: Dialect, sql: &str) -> QueryParameters {
+    let mut positional = 0usize;
+    let mut named: Vec<String> = Vec::new();
+    let mut mixed = false;
+    for statement in split_statements(sql) {
+        let mut has_positional = false;
+        let mut has_named = false;
+        let mut questions = 0usize;
+        for token in scan_tokens(dialect, &statement) {
+            match token.placeholder {
+                Placeholder::Question => {
+                    questions += 1;
+                    positional = positional.max(questions);
+                    has_positional = true;
+                }
+                Placeholder::Dollar(number) => {
+                    positional = positional.max(number);
+                    has_positional = true;
+                }
+                Placeholder::Named(name) => {
+                    has_named = true;
+                    if !named.iter().any(|seen| *seen == name) {
+                        named.push(name);
+                    }
+                }
+            }
+        }
+        if has_positional && has_named {
+            mixed = true;
+        }
+    }
+    QueryParameters {
+        positional,
+        named,
+        mixed,
+    }
+}
+
+fn substitute(
+    dialect: Dialect,
+    statement: &str,
+    params: Option<&QueryParams>,
+) -> AppResult<String> {
+    let tokens = scan_tokens(dialect, statement);
+    if tokens.is_empty() {
+        return Ok(statement.to_string());
+    }
+    let mut out = String::with_capacity(statement.len() + 8);
+    let mut last = 0usize;
+    let mut questions = 0usize;
+    let mut has_positional = false;
+    let mut has_named = false;
+    for token in tokens {
+        let (cell, label) = match &token.placeholder {
+            Placeholder::Question => {
+                has_positional = true;
+                questions += 1;
+                (
+                    params.and_then(|p| p.positional.get(questions - 1)),
+                    questions.to_string(),
+                )
+            }
+            Placeholder::Dollar(number) => {
+                has_positional = true;
+                (
+                    params.and_then(|p| p.positional.get(number - 1)),
+                    format!("${number}"),
+                )
+            }
+            Placeholder::Named(name) => {
+                has_named = true;
+                (params.and_then(|p| p.named.get(name)), format!(":{name}"))
+            }
+        };
+        if has_positional && has_named {
+            return Err(AppError::validation(
+                "Use either positional or named parameters in a statement, not both.",
+            ));
+        }
+        let Some(cell) = cell else {
+            return Err(AppError::validation(format!(
+                "Parameter {label} needs a value."
+            )));
+        };
+        out.push_str(&statement[last..token.start]);
+        out.push_str(&literal(dialect, cell)?);
+        last = token.end;
+    }
+    out.push_str(&statement[last..]);
+    Ok(out)
+}
+
+fn unused_notices(params: Option<&QueryParams>, scan: &QueryParameters) -> Vec<String> {
+    let Some(params) = params else {
+        return vec![];
+    };
+    let mut notices = Vec::new();
+    if params.positional.len() > scan.positional {
+        for index in (scan.positional + 1)..=params.positional.len() {
+            notices.push(format!(
+                "Positional parameter {index} is not used by the script."
+            ));
+        }
+    }
+    for name in params.named.keys() {
+        if !scan.named.iter().any(|seen| seen == name) {
+            notices.push(format!(
+                "Named parameter :{name} is not used by the script."
+            ));
+        }
+    }
+    notices
 }
 
 fn is_select_like(sql: &str) -> bool {
@@ -483,7 +756,17 @@ pub async fn execute(
     sql: &str,
     limit: Option<u32>,
 ) -> AppResult<QueryResult> {
-    execute_with_cancel(state, connection_id, database, schema, sql, limit, None).await
+    execute_with_cancel(
+        state,
+        connection_id,
+        database,
+        schema,
+        sql,
+        limit,
+        None,
+        None,
+    )
+    .await
 }
 
 pub async fn execute_with_cancel(
@@ -494,28 +777,40 @@ pub async fn execute_with_cancel(
     sql: &str,
     limit: Option<u32>,
     query_id: Option<&str>,
+    params: Option<&QueryParams>,
 ) -> AppResult<QueryResult> {
     let profile = db::profile(state, connection_id)?;
-    if !profile.dialect.is_sql() {
+    let dialect = profile.dialect;
+    if !dialect.is_sql() {
         return Err(AppError::unsupported(
             "SQL queries are not available for MongoDB connections.",
         ));
     }
-    let statements = split_statements(sql);
-    if statements.is_empty() {
+    let raw = split_statements(sql);
+    if raw.is_empty() {
         return Err(AppError::validation("Nothing to run."));
     }
+    let scan = scan_parameters(dialect, sql);
+    if scan.mixed {
+        return Err(AppError::validation(
+            "Use either positional or named parameters in a statement, not both.",
+        ));
+    }
+    let statements: Vec<String> = raw
+        .iter()
+        .map(|statement| substitute(dialect, statement, params))
+        .collect::<AppResult<Vec<_>>>()?;
     for st in &statements {
         if looks_write(st) {
             ensure_writable(&profile)?;
         }
     }
+    let notices = unused_notices(params, &scan);
     let kind = db::pool_for(state, connection_id, Some(database)).await?;
     let cap = limit.unwrap_or(500).clamp(1, 5000) as usize;
     let started = Instant::now();
-    let total = statements.len();
 
-    let result = match &kind {
+    let run = match &kind {
         PoolKind::MySql(pool) => {
             let mut conn = pool.acquire().await?;
             let connection_server_id: u64 = sqlx::query_scalar("SELECT CONNECTION_ID()")
@@ -527,7 +822,7 @@ pub async fn execute_with_cancel(
                 connection_id,
                 crate::cancel::BackendRef::MySql(connection_server_id),
             );
-            run_script_mysql(state, query_id, &mut conn, &statements, cap, total, started).await
+            run_script_mysql(state, query_id, &mut conn, &statements, cap).await
         }
         PoolKind::Pg(pool) => {
             let mut conn = pool.acquire().await?;
@@ -547,30 +842,87 @@ pub async fn execute_with_cancel(
                 connection_id,
                 crate::cancel::BackendRef::Postgres(pid),
             );
-            run_script_pg(state, query_id, &mut conn, &statements, cap, total, started).await
+            run_script_pg(state, query_id, &mut conn, &statements, cap).await
         }
         PoolKind::Mongo(_) => Err(AppError::unsupported(
             "SQL queries are not available for MongoDB connections.",
         )),
     };
     crate::cancel::remove(state, query_id);
-    result
+    let run = run?;
+    Ok(finish(run, notices, started))
 }
 
 fn cancelled() -> AppError {
     AppError::new("cancelled", "Query cancelled.")
 }
 
-fn finish(
-    mut last: QueryResult,
+struct ScriptRun {
+    sets: Vec<ResultSet>,
+    error: Option<QueryError>,
     notices: Vec<String>,
-    total: usize,
-    started: Instant,
-) -> QueryResult {
-    last.statements = total;
-    last.duration_ms = started.elapsed().as_millis() as u64;
-    last.notices.extend(notices);
-    last
+}
+
+const TOTAL_ROW_BUDGET: usize = 20_000;
+
+fn query_error(index: usize, error: AppError) -> QueryError {
+    QueryError {
+        index,
+        code: error.code,
+        message: error.message,
+    }
+}
+
+fn apply_row_budget(set: &mut ResultSet, budget: &mut usize, notices: &mut Vec<String>) {
+    if set.truncated {
+        notices.push(format!(
+            "Statement {} shows the first {} of {} row(s).",
+            set.index,
+            set.rows.len(),
+            set.row_count
+        ));
+    }
+    if set.row_count == 0 {
+        return;
+    }
+    let capped = |notices: &mut Vec<String>| {
+        if !notices
+            .iter()
+            .any(|notice| notice.starts_with("Result rows are capped"))
+        {
+            notices.push(format!(
+                "Result rows are capped at {TOTAL_ROW_BUDGET}; later sets keep their columns only."
+            ));
+        }
+    };
+    if *budget == 0 {
+        set.rows.clear();
+        set.truncated = true;
+        capped(notices);
+    } else if set.rows.len() > *budget {
+        set.rows.truncate(*budget);
+        set.truncated = true;
+        capped(notices);
+    }
+    *budget = budget.saturating_sub(set.rows.len());
+}
+
+fn finish(run: ScriptRun, mut notices: Vec<String>, started: Instant) -> QueryResult {
+    notices.extend(run.notices);
+    let mut result = QueryResult::empty();
+    result.duration_ms = started.elapsed().as_millis() as u64;
+    result.error = run.error;
+    result.results = run.sets;
+    result.statements = result.results.len();
+    if let Some(last) = result.results.iter().rev().find(|set| set.error.is_none()) {
+        result.columns = last.columns.clone();
+        result.rows = last.rows.clone();
+        result.row_count = last.row_count;
+        result.affected_rows = last.affected_rows;
+        result.last_insert_id = last.last_insert_id.clone();
+    }
+    result.notices = notices;
+    result
 }
 
 async fn run_script_mysql(
@@ -579,33 +931,36 @@ async fn run_script_mysql(
     conn: &mut sqlx::MySqlConnection,
     statements: &[String],
     cap: usize,
-    total: usize,
-    started: Instant,
-) -> AppResult<QueryResult> {
+) -> AppResult<ScriptRun> {
+    let mut sets = Vec::new();
     let mut notices = Vec::new();
-    let mut last = QueryResult::empty();
+    let mut error = None;
+    let mut budget = TOTAL_ROW_BUDGET;
     for (i, st) in statements.iter().enumerate() {
         if crate::cancel::is_cancelled(state, query_id) {
             return Err(cancelled());
         }
-        let one = run_mysql(conn, st, cap).await?;
-        if total > 1 {
-            notices.push(format!(
-                "{}: {} row(s), {} affected",
-                i + 1,
-                one.row_count,
-                one.affected_rows
-            ));
+        let index = i + 1;
+        match run_mysql(conn, st, cap, index).await {
+            Ok(mut set) => {
+                apply_row_budget(&mut set, &mut budget, &mut notices);
+                sets.push(set);
+            }
+            Err(err) => {
+                let failure = query_error(index, err);
+                let mut set = ResultSet::empty(index, st.clone());
+                set.error = Some(failure.clone());
+                sets.push(set);
+                error = Some(failure);
+                break;
+            }
         }
-        if one.row_count > cap {
-            notices.push(format!(
-                "Showing the first {cap} of {} row(s).",
-                one.row_count
-            ));
-        }
-        last = one;
     }
-    Ok(finish(last, notices, total, started))
+    Ok(ScriptRun {
+        sets,
+        error,
+        notices,
+    })
 }
 
 async fn run_script_pg(
@@ -614,42 +969,46 @@ async fn run_script_pg(
     conn: &mut sqlx::PgConnection,
     statements: &[String],
     cap: usize,
-    total: usize,
-    started: Instant,
-) -> AppResult<QueryResult> {
+) -> AppResult<ScriptRun> {
+    let mut sets = Vec::new();
     let mut notices = Vec::new();
-    let mut last = QueryResult::empty();
+    let mut error = None;
+    let mut budget = TOTAL_ROW_BUDGET;
     for (i, st) in statements.iter().enumerate() {
         if crate::cancel::is_cancelled(state, query_id) {
             return Err(cancelled());
         }
-        let one = run_pg(conn, st, cap).await?;
-        if total > 1 {
-            notices.push(format!(
-                "{}: {} row(s), {} affected",
-                i + 1,
-                one.row_count,
-                one.affected_rows
-            ));
+        let index = i + 1;
+        match run_pg(conn, st, cap, index).await {
+            Ok(mut set) => {
+                apply_row_budget(&mut set, &mut budget, &mut notices);
+                sets.push(set);
+            }
+            Err(err) => {
+                let failure = query_error(index, err);
+                let mut set = ResultSet::empty(index, st.clone());
+                set.error = Some(failure.clone());
+                sets.push(set);
+                error = Some(failure);
+                break;
+            }
         }
-        if one.row_count > cap {
-            notices.push(format!(
-                "Showing the first {cap} of {} row(s).",
-                one.row_count
-            ));
-        }
-        last = one;
     }
-    Ok(finish(last, notices, total, started))
+    Ok(ScriptRun {
+        sets,
+        error,
+        notices,
+    })
 }
 
 async fn run_mysql(
     conn: &mut sqlx::MySqlConnection,
     sql: &str,
     cap: usize,
-) -> AppResult<QueryResult> {
+    index: usize,
+) -> AppResult<ResultSet> {
     let started = Instant::now();
-    let mut result = if is_select_like(sql) {
+    if is_select_like(sql) {
         let rows = sqlx::query(sql).fetch_all(&mut *conn).await?;
         let columns = columns_mysql(&rows);
         let mut data: Vec<Vec<Cell>> = rows
@@ -657,51 +1016,47 @@ async fn run_mysql(
             .map(|r| (0..r.columns().len()).map(|i| decode_mysql(r, i)).collect())
             .collect();
         let fetched = data.len();
-        if data.len() > cap {
+        let truncated = fetched > cap;
+        if truncated {
             data.truncate(cap);
         }
-        QueryResult {
+        Ok(ResultSet {
+            index,
+            sql: sql.to_string(),
             columns,
-            row_count: fetched,
             rows: data,
+            row_count: fetched,
             affected_rows: 0,
             last_insert_id: None,
             duration_ms: started.elapsed().as_millis() as u64,
-            statements: 1,
-            notices: vec![],
-        }
+            truncated,
+            error: None,
+        })
     } else {
         let res = sqlx::query(sql).execute(&mut *conn).await?;
-        QueryResult {
+        Ok(ResultSet {
+            index,
+            sql: sql.to_string(),
             columns: vec![],
             rows: vec![],
             row_count: 0,
             affected_rows: res.rows_affected(),
-            last_insert_id: if res.last_insert_id() > 0 {
-                Some(res.last_insert_id().to_string())
-            } else {
-                None
-            },
+            last_insert_id: (res.last_insert_id() > 0).then(|| res.last_insert_id().to_string()),
             duration_ms: started.elapsed().as_millis() as u64,
-            statements: 1,
-            notices: vec![],
-        }
-    };
-    if result.rows.len() == HARD_ROW_CAP {
-        result
-            .notices
-            .push(format!("Result capped at {HARD_ROW_CAP} rows."));
+            truncated: false,
+            error: None,
+        })
     }
-    Ok(result)
 }
 
 async fn run_pg(
     conn: &mut sqlx::PgConnection,
     sql: &str,
     cap: usize,
-) -> AppResult<QueryResult> {
+    index: usize,
+) -> AppResult<ResultSet> {
     let started = Instant::now();
-    let mut result = if is_select_like(sql) {
+    if is_select_like(sql) {
         let rows = sqlx::query(sql).fetch_all(&mut *conn).await?;
         let columns = columns_pg(&rows);
         let mut data: Vec<Vec<Cell>> = rows
@@ -709,38 +1064,37 @@ async fn run_pg(
             .map(|r| (0..r.columns().len()).map(|i| decode_pg(r, i)).collect())
             .collect();
         let fetched = data.len();
-        if data.len() > cap {
+        let truncated = fetched > cap;
+        if truncated {
             data.truncate(cap);
         }
-        QueryResult {
+        Ok(ResultSet {
+            index,
+            sql: sql.to_string(),
             columns,
-            row_count: fetched,
             rows: data,
+            row_count: fetched,
             affected_rows: 0,
             last_insert_id: None,
             duration_ms: started.elapsed().as_millis() as u64,
-            statements: 1,
-            notices: vec![],
-        }
+            truncated,
+            error: None,
+        })
     } else {
         let res = sqlx::query(sql).execute(&mut *conn).await?;
-        QueryResult {
+        Ok(ResultSet {
+            index,
+            sql: sql.to_string(),
             columns: vec![],
             rows: vec![],
             row_count: 0,
             affected_rows: res.rows_affected(),
             last_insert_id: None,
             duration_ms: started.elapsed().as_millis() as u64,
-            statements: 1,
-            notices: vec![],
-        }
-    };
-    if result.rows.len() == HARD_ROW_CAP {
-        result
-            .notices
-            .push(format!("Result capped at {HARD_ROW_CAP} rows."));
+            truncated: false,
+            error: None,
+        })
     }
-    Ok(result)
 }
 
 // --------------------------------------------------------------- table access
@@ -753,16 +1107,76 @@ fn where_clause(dialect: Dialect, filters: &[Filter]) -> AppResult<String> {
     for f in filters {
         let col = quote_ident(dialect, &f.column);
         let part = match f.op.as_str() {
-            "eq" => format!("{col} = {}", literal(dialect, f.value.as_ref().ok_or_else(|| AppError::validation("Filter value missing."))?)?),
-            "ne" => format!("{col} <> {}", literal(dialect, f.value.as_ref().ok_or_else(|| AppError::validation("Filter value missing."))?)?),
-            "gt" => format!("{col} > {}", literal(dialect, f.value.as_ref().ok_or_else(|| AppError::validation("Filter value missing."))?)?),
-            "gte" => format!("{col} >= {}", literal(dialect, f.value.as_ref().ok_or_else(|| AppError::validation("Filter value missing."))?)?),
-            "lt" => format!("{col} < {}", literal(dialect, f.value.as_ref().ok_or_else(|| AppError::validation("Filter value missing."))?)?),
-            "lte" => format!("{col} <= {}", literal(dialect, f.value.as_ref().ok_or_else(|| AppError::validation("Filter value missing."))?)?),
-            "like" => format!("{col} LIKE {}", literal(dialect, f.value.as_ref().ok_or_else(|| AppError::validation("Filter value missing."))?)?),
+            "eq" => format!(
+                "{col} = {}",
+                literal(
+                    dialect,
+                    f.value
+                        .as_ref()
+                        .ok_or_else(|| AppError::validation("Filter value missing."))?
+                )?
+            ),
+            "ne" => format!(
+                "{col} <> {}",
+                literal(
+                    dialect,
+                    f.value
+                        .as_ref()
+                        .ok_or_else(|| AppError::validation("Filter value missing."))?
+                )?
+            ),
+            "gt" => format!(
+                "{col} > {}",
+                literal(
+                    dialect,
+                    f.value
+                        .as_ref()
+                        .ok_or_else(|| AppError::validation("Filter value missing."))?
+                )?
+            ),
+            "gte" => format!(
+                "{col} >= {}",
+                literal(
+                    dialect,
+                    f.value
+                        .as_ref()
+                        .ok_or_else(|| AppError::validation("Filter value missing."))?
+                )?
+            ),
+            "lt" => format!(
+                "{col} < {}",
+                literal(
+                    dialect,
+                    f.value
+                        .as_ref()
+                        .ok_or_else(|| AppError::validation("Filter value missing."))?
+                )?
+            ),
+            "lte" => format!(
+                "{col} <= {}",
+                literal(
+                    dialect,
+                    f.value
+                        .as_ref()
+                        .ok_or_else(|| AppError::validation("Filter value missing."))?
+                )?
+            ),
+            "like" => format!(
+                "{col} LIKE {}",
+                literal(
+                    dialect,
+                    f.value
+                        .as_ref()
+                        .ok_or_else(|| AppError::validation("Filter value missing."))?
+                )?
+            ),
             "isNull" => format!("{col} IS NULL"),
             "notNull" => format!("{col} IS NOT NULL"),
-            other => return Err(AppError::validation(format!("Unsupported filter operator: {other}"))),
+            other => {
+                return Err(AppError::validation(format!(
+                    "Unsupported filter operator: {other}"
+                )));
+            }
         };
         parts.push(part);
     }
@@ -779,7 +1193,9 @@ pub async fn fetch_rows(
 ) -> AppResult<TablePage> {
     let profile = db::profile(state, connection_id)?;
     if !profile.dialect.is_sql() {
-        return Err(AppError::unsupported("Use the collection view for MongoDB."));
+        return Err(AppError::unsupported(
+            "Use the collection view for MongoDB.",
+        ));
     }
     let kind = db::pool_for(state, connection_id, Some(database)).await?;
     let dialect = profile.dialect;
@@ -805,7 +1221,10 @@ pub async fn fetch_rows(
         order_sql = format!(" ORDER BY {}", parts.join(", "));
     }
 
-    let sql = format!("SELECT * FROM {target}{where_sql}{order_sql} LIMIT {limit} OFFSET {}", query.offset);
+    let sql = format!(
+        "SELECT * FROM {target}{where_sql}{order_sql} LIMIT {limit} OFFSET {}",
+        query.offset
+    );
     let count_sql = format!("SELECT COUNT(*) FROM {target}{where_sql}");
 
     match kind {
@@ -847,7 +1266,9 @@ pub async fn fetch_rows(
                 duration_ms: started.elapsed().as_millis() as u64,
             })
         }
-        PoolKind::Mongo(_) => Err(AppError::unsupported("Use the collection view for MongoDB.")),
+        PoolKind::Mongo(_) => Err(AppError::unsupported(
+            "Use the collection view for MongoDB.",
+        )),
     }
 }
 
@@ -859,7 +1280,9 @@ async fn run_write(
 ) -> AppResult<WriteResult> {
     let profile = db::profile(state, connection_id)?;
     if !profile.dialect.is_sql() {
-        return Err(AppError::unsupported("Use the document editor for MongoDB."));
+        return Err(AppError::unsupported(
+            "Use the document editor for MongoDB.",
+        ));
     }
     ensure_writable(&profile)?;
     let kind = db::pool_for(state, connection_id, Some(database)).await?;
@@ -876,7 +1299,9 @@ async fn run_write(
                 affected_rows: res.rows_affected(),
             })
         }
-        PoolKind::Mongo(_) => Err(AppError::unsupported("Use the document editor for MongoDB.")),
+        PoolKind::Mongo(_) => Err(AppError::unsupported(
+            "Use the document editor for MongoDB.",
+        )),
     }
 }
 
@@ -888,7 +1313,13 @@ fn key_clause(dialect: Dialect, key: &BTreeMap<String, Cell>) -> AppResult<Strin
     }
     let parts: Vec<String> = key
         .iter()
-        .map(|(col, cell)| Ok(format!("{} = {}", quote_ident(dialect, col), literal(dialect, cell)?)))
+        .map(|(col, cell)| {
+            Ok(format!(
+                "{} = {}",
+                quote_ident(dialect, col),
+                literal(dialect, cell)?
+            ))
+        })
         .collect::<AppResult<Vec<_>>>()?;
     Ok(parts.join(" AND "))
 }
@@ -936,7 +1367,13 @@ pub async fn update_row(
     let dialect = profile.dialect;
     let sets: Vec<String> = values
         .iter()
-        .map(|(c, v)| Ok(format!("{} = {}", quote_ident(dialect, c), literal(dialect, v)?)))
+        .map(|(c, v)| {
+            Ok(format!(
+                "{} = {}",
+                quote_ident(dialect, c),
+                literal(dialect, v)?
+            ))
+        })
         .collect::<AppResult<Vec<_>>>()?;
     let sql = format!(
         "UPDATE {} SET {} WHERE {}",
@@ -1012,5 +1449,126 @@ mod tests {
     fn quotes_identifiers_per_dialect() {
         assert_eq!(quote_ident(Dialect::Mysql, "a`b"), "`a``b`");
         assert_eq!(quote_ident(Dialect::Postgres, "a\"b"), "\"a\"\"b\"");
+    }
+
+    #[test]
+    fn scans_mysql_parameters() {
+        let scan = scan_parameters(Dialect::Mysql, "SELECT ?; SELECT ?, ?");
+        assert_eq!(scan.positional, 2);
+        assert!(scan.named.is_empty());
+        assert!(!scan.mixed);
+    }
+
+    #[test]
+    fn scans_postgres_parameters_and_skips_operators() {
+        let scan = scan_parameters(
+            Dialect::Postgres,
+            "SELECT data ? 'key', $1::text, arr[lo:hi] FROM t WHERE $2 = 1",
+        );
+        assert_eq!(scan.positional, 2);
+        assert!(scan.named.is_empty());
+        let scan = scan_parameters(Dialect::Postgres, "SELECT :name, $1");
+        assert!(scan.mixed);
+        assert_eq!(scan.named, vec!["name".to_string()]);
+    }
+
+    #[test]
+    fn scans_named_and_ignores_casts_and_assignments() {
+        let scan = scan_parameters(Dialect::Mysql, "SELECT :a, @x := 1, ':b', `c:d`");
+        assert_eq!(scan.named, vec!["a".to_string()]);
+        let scan = scan_parameters(Dialect::Postgres, "SELECT x::text, :a FROM t");
+        assert_eq!(scan.named, vec!["a".to_string()]);
+        assert_eq!(scan.positional, 0);
+    }
+
+    #[test]
+    fn skips_dollar_quotes_and_casts() {
+        let scan = scan_parameters(
+            Dialect::Postgres,
+            "SELECT $$ ? $1 :x $$, x::text, $1 FROM t",
+        );
+        assert_eq!(scan.positional, 1);
+        assert!(scan.named.is_empty());
+    }
+
+    #[test]
+    fn substitutes_typed_values_per_statement() {
+        let params = QueryParams {
+            positional: vec![Cell::Text { v: "a;b".into() }],
+            named: BTreeMap::new(),
+        };
+        assert_eq!(
+            substitute(Dialect::Mysql, "SELECT ?", Some(&params)).unwrap(),
+            "SELECT 'a;b'"
+        );
+        let params = QueryParams {
+            positional: vec![Cell::Int { v: "5".into() }],
+            named: BTreeMap::from([("name".to_string(), Cell::Text { v: "x".into() })]),
+        };
+        assert_eq!(
+            substitute(Dialect::Postgres, "SELECT $1", Some(&params)).unwrap(),
+            "SELECT 5"
+        );
+        assert_eq!(
+            substitute(Dialect::Postgres, "SELECT :name", Some(&params)).unwrap(),
+            "SELECT 'x'"
+        );
+    }
+
+    #[test]
+    fn refuses_a_missing_parameter_value() {
+        let err = substitute(Dialect::Mysql, "SELECT ?", None).unwrap_err();
+        assert_eq!(err.code, "validation");
+        assert!(err.message.contains("Parameter 1"));
+        let err = substitute(Dialect::Postgres, "SELECT $3", None).unwrap_err();
+        assert!(err.message.contains("$3"));
+    }
+
+    #[test]
+    fn refuses_mixed_styles_in_one_statement() {
+        let params = QueryParams {
+            positional: vec![Cell::Int { v: "1".into() }],
+            named: BTreeMap::from([("a".to_string(), Cell::Int { v: "2".into() })]),
+        };
+        let err = substitute(Dialect::Mysql, "SELECT ?, :a", Some(&params)).unwrap_err();
+        assert!(err.message.contains("not both"));
+    }
+
+    #[test]
+    fn reports_unused_parameters() {
+        let scan = scan_parameters(Dialect::Mysql, "SELECT ?");
+        let params = QueryParams {
+            positional: vec![Cell::Int { v: "1".into() }, Cell::Int { v: "2".into() }],
+            named: BTreeMap::from([("a".to_string(), Cell::Int { v: "3".into() })]),
+        };
+        let notices = unused_notices(Some(&params), &scan);
+        assert_eq!(notices.len(), 2);
+    }
+
+    #[test]
+    fn spends_and_drops_the_row_budget() {
+        let mut budget = 2usize;
+        let mut notices = Vec::new();
+        let mut first = ResultSet::empty(1, "SELECT 1".into());
+        first.row_count = 3;
+        first.rows = vec![vec![Cell::Null]; 3];
+        apply_row_budget(&mut first, &mut budget, &mut notices);
+        assert_eq!(first.rows.len(), 2);
+        assert!(first.truncated);
+        assert_eq!(budget, 0);
+
+        let mut second = ResultSet::empty(2, "SELECT 2".into());
+        second.row_count = 5;
+        second.rows = vec![vec![Cell::Null]; 5];
+        apply_row_budget(&mut second, &mut budget, &mut notices);
+        assert!(second.rows.is_empty());
+        assert!(second.truncated);
+        assert_eq!(
+            notices
+                .iter()
+                .filter(|notice| notice.starts_with("Result rows are capped"))
+                .count(),
+            1
+        );
     }
 }

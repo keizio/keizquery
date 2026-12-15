@@ -9,8 +9,19 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 /* ------------------------------------------------------------------ types */
 
 export type Dialect = "mysql" | "mariadb" | "postgres" | "mongodb";
-export type SslMode = "disable" | "prefer" | "require";
+export type SslMode =
+  | "disable"
+  | "prefer"
+  | "require"
+  | "verify-ca"
+  | "verify-full";
 export type SshAuth = "password" | "key";
+
+export interface SslFiles {
+  caPath: string | null; // PEM CA / chain used for verification
+  clientCertPath: string | null; // PEM client certificate
+  clientKeyPath: string | null; // unencrypted PEM private key
+}
 
 export interface SshConfig {
   enabled: boolean;
@@ -38,6 +49,7 @@ export interface ConnectionProfile {
   username: string;
   database: string | null;
   ssl: SslMode;
+  sslFiles?: SslFiles | null;
   color: string | null;
   readOnly: boolean;
   /** Sanitized URI (password removed); present when added from a connection string. */
@@ -56,6 +68,7 @@ export interface ConnectionInput {
   password?: string | null; // write-only, optional on update
   database?: string | null;
   ssl?: SslMode;
+  sslFiles?: SslFiles | null;
   color?: string | null;
   readOnly?: boolean;
   /** Raw URI on input; Rust strips the password before storing it. */
@@ -96,15 +109,55 @@ export interface ResultColumn {
   typeName: string;
 }
 
-export interface QueryResult {
+export interface QueryParams {
+  positional?: Cell[]; // nth ? (MySQL) or $n (PostgreSQL, index n-1)
+  named?: Record<string, Cell>; // :name
+}
+
+export interface QueryParameters {
+  positional: number; // highest positional index used, 0 when none
+  named: string[]; // unique names, first-appearance order
+  mixed: boolean; // positional and named in the same statement
+}
+
+export interface QueryError {
+  index: number; // 1-based statement index that failed
+  code: string; // same codes as IpcError
+  message: string;
+}
+
+export interface QueryTarget {
+  database: string;
+  schema: string;
+  table: string;
+  /** Source columns in select-list order; null for `SELECT *`. */
+  columns: string[] | null;
+}
+
+export interface ResultSet {
+  index: number; // 1-based statement index in the script
+  sql: string; // statement text as executed (parameters substituted)
   columns: ResultColumn[];
   rows: Cell[][];
   rowCount: number;
   affectedRows: number;
   lastInsertId: string | null;
   durationMs: number;
-  statements: number;
+  truncated: boolean; // per-set cap or row budget reached
+  error: QueryError | null;
+}
+
+export interface QueryResult {
+  columns: ResultColumn[]; // mirrors the last successful set
+  rows: Cell[][];
+  rowCount: number;
+  affectedRows: number;
+  lastInsertId: string | null;
+  durationMs: number; // wall time for the whole script
+  statements: number; // statements attempted
   notices: string[];
+  results: ResultSet[];
+  error: QueryError | null; // first failed statement, null on success
 }
 
 export type FilterOp =
@@ -692,6 +745,19 @@ export function dropDatabase(id: string, database: string): Promise<void> {
 
 /* ------------------------------------------------------------ query / grid */
 
+export function scanQueryParameters(id: string, sql: string): Promise<QueryParameters> {
+  return call<QueryParameters>("scan_query_parameters", { id, sql });
+}
+
+export function queryTarget(
+  id: string,
+  database: string,
+  schema: string,
+  sql: string,
+): Promise<QueryTarget | null> {
+  return call<QueryTarget | null>("query_target", { id, database, schema, sql });
+}
+
 export function executeQuery(
   id: string,
   database: string,
@@ -699,8 +765,17 @@ export function executeQuery(
   sql: string,
   limit?: number,
   queryId?: string | null,
+  params?: QueryParams | null,
 ): Promise<QueryResult> {
-  return call<QueryResult>("execute_query", { id, database, schema, sql, limit, queryId });
+  return call<QueryResult>("execute_query", {
+    id,
+    database,
+    schema,
+    sql,
+    limit,
+    queryId,
+    params,
+  });
 }
 
 export function cancelQuery(queryId: string): Promise<CancelResult> {

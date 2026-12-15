@@ -86,6 +86,12 @@ impl ProfileStore {
         if profile.port == 0 {
             profile.port = profile.dialect.default_port();
         }
+        if profile.ssh.as_ref().is_some_and(|ssh| ssh.enabled) && crate::connstr::is_srv(&profile) {
+            return Err(crate::error::AppError::validation(
+                "A mongodb+srv:// connection cannot use an SSH tunnel; use mongodb:// with the host and port.",
+            ));
+        }
+        crate::tls::validate(&profile)?;
         if profile.created_at.is_empty() {
             profile.created_at = chrono::Utc::now().to_rfc3339();
         }
@@ -250,6 +256,7 @@ pub fn new_profile(input: crate::types::ConnectionInput) -> ConnectionProfile {
         username: input.username,
         database: input.database.filter(|d| !d.trim().is_empty()),
         ssl: input.ssl.unwrap_or_default(),
+        ssl_files: input.ssl_files.filter(|files| !files.is_empty()),
         color: input.color,
         read_only: input.read_only.unwrap_or(false),
         connection_string: input.connection_string.filter(|uri| !uri.trim().is_empty()),

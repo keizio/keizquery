@@ -19,6 +19,7 @@ import {
   type IpcError,
   type SshAuth,
   type SshHostKeyInfo,
+  type SslFiles,
   type SslMode,
 } from "../../lib/ipc";
 import { DIALECT_LIST, DIALECTS } from "../../lib/dialect";
@@ -36,6 +37,64 @@ type EntryMode = "fields" | "uri";
 
 const COLORS = ["#e8a33d", "#6aa8d8", "#7fb87a", "#c98d9e", "#9aa5b4"];
 
+function sslFilesInput(form: FormState): SslFiles | null {
+  const caPath = form.sslCaPath.trim();
+  const clientCertPath = form.sslClientCertPath.trim();
+  const clientKeyPath = form.sslClientKeyPath.trim();
+  if (!caPath && !clientCertPath && !clientKeyPath) return null;
+  return {
+    caPath: caPath || null,
+    clientCertPath: clientCertPath || null,
+    clientKeyPath: clientKeyPath || null,
+  };
+}
+
+interface SslFileRowProps {
+  label: string;
+  hint: string;
+  value: string;
+  onChange: (value: string) => void;
+  onBrowse: () => void;
+  onClear: () => void;
+}
+
+function SslFileRow({
+  label,
+  hint,
+  value,
+  onChange,
+  onBrowse,
+  onClear,
+}: SslFileRowProps) {
+  return (
+    <label className="field field-span-2">
+      <span className="field-label">
+        {label} <span className="field-hint">{hint}</span>
+      </span>
+      <div className="builder-row">
+        <input
+          className="input mono"
+          value={value}
+          onChange={(event) => onChange(event.target.value)}
+          placeholder="not set"
+          spellCheck={false}
+        />
+        <button type="button" className="btn btn-sm" onClick={onBrowse}>
+          Browse…
+        </button>
+        <button
+          type="button"
+          className="btn btn-sm btn-ghost"
+          onClick={onClear}
+          disabled={!value}
+        >
+          Clear
+        </button>
+      </div>
+    </label>
+  );
+}
+
 interface FormState {
   name: string;
   dialect: Dialect;
@@ -45,6 +104,9 @@ interface FormState {
   password: string;
   database: string;
   ssl: SslMode;
+  sslCaPath: string;
+  sslClientCertPath: string;
+  sslClientKeyPath: string;
   color: string;
   readOnly: boolean;
 }
@@ -60,6 +122,9 @@ function initialForm(profile: ConnectionProfile | null): FormState {
       password: "",
       database: "",
       ssl: "prefer",
+      sslCaPath: "",
+      sslClientCertPath: "",
+      sslClientKeyPath: "",
       color: COLORS[0],
       readOnly: false,
     };
@@ -73,6 +138,9 @@ function initialForm(profile: ConnectionProfile | null): FormState {
     password: "",
     database: profile.database ?? "",
     ssl: profile.ssl,
+    sslCaPath: profile.sslFiles?.caPath ?? "",
+    sslClientCertPath: profile.sslFiles?.clientCertPath ?? "",
+    sslClientKeyPath: profile.sslFiles?.clientKeyPath ?? "",
     color: profile.color ?? COLORS[0],
     readOnly: profile.readOnly,
   };
@@ -133,6 +201,7 @@ export function ConnectionDialog({ profile, onClose }: Props) {
           ? (uriValue?.database ?? (form.database.trim() || null))
           : form.database.trim() || null,
       ssl: mode === "uri" ? (uriValue?.ssl ?? form.ssl) : form.ssl,
+      sslFiles: sslFilesInput(form),
       color: form.color || null,
       readOnly: form.readOnly,
       connectionString: mode === "uri" ? uriText.trim() : null,
@@ -268,6 +337,18 @@ export function ConnectionDialog({ profile, onClose }: Props) {
         errors.port = "Port must be 1–65535.";
       }
     }
+    const files = sslFilesInput(form);
+    if (files) {
+      const sslMode = mode === "uri" ? (uriValue?.ssl ?? form.ssl) : form.ssl;
+      if (effectiveDialect === "mongodb") {
+        errors.sslFiles = "TLS certificate files are not supported for MongoDB.";
+      } else if (sslMode === "disable") {
+        errors.sslFiles =
+          "SSL is disabled; clear the certificate files or choose a TLS mode.";
+      } else if (Boolean(files.clientCertPath) !== Boolean(files.clientKeyPath)) {
+        errors.sslFiles = "A client certificate and its key must be supplied together.";
+      }
+    }
     if (sshEnabled) {
       if (!sshHost.trim()) errors.sshHost = "SSH jump host is required.";
       const sshPortNumber = Number(sshPort);
@@ -296,6 +377,25 @@ export function ConnectionDialog({ profile, onClose }: Props) {
         setSshKeyPath(selected);
         setProbeResult(null);
         setProbeError(null);
+      }
+    } catch (error) {
+      notify("Could not open the file picker.", "error", String(error));
+    }
+  };
+
+  const chooseSslFile = async (
+    key: "sslCaPath" | "sslClientCertPath" | "sslClientKeyPath",
+  ) => {
+    try {
+      const selected = await open({ multiple: false, directory: false });
+      if (typeof selected === "string") {
+        set(key, selected);
+        setFieldErrors((current) => {
+          if (!current.sslFiles) return current;
+          const next = { ...current };
+          delete next.sslFiles;
+          return next;
+        });
       }
     } catch (error) {
       notify("Could not open the file picker.", "error", String(error));
@@ -475,6 +575,8 @@ export function ConnectionDialog({ profile, onClose }: Props) {
                 <option value="disable">Disable</option>
                 <option value="prefer">Prefer</option>
                 <option value="require">Require</option>
+                <option value="verify-ca">Verify CA</option>
+                <option value="verify-full">Verify CA + host name</option>
               </select>
             </label>
 
@@ -601,6 +703,58 @@ export function ConnectionDialog({ profile, onClose }: Props) {
             </label>
           </>
         )}
+
+        {effectiveDialect !== "mongodb" ? (
+          mode === "fields" ? (
+            <>
+              <div className="field field-span-2">
+                <span className="field-label">
+                  TLS certificates{" "}
+                  <span className="field-hint">
+                    optional · paths only, no passphrase is stored
+                  </span>
+                </span>
+                {fieldErrors.sslFiles ? (
+                  <span className="field-error">{fieldErrors.sslFiles}</span>
+                ) : (
+                  <span className="field-hint">
+                    Used by verify-ca and verify-full. Behind an SSH tunnel the TLS
+                    peer is 127.0.0.1, so prefer verify-ca there.
+                  </span>
+                )}
+              </div>
+              <SslFileRow
+                label="CA certificate"
+                hint="PEM CA used for verification"
+                value={form.sslCaPath}
+                onChange={(value) => set("sslCaPath", value)}
+                onBrowse={() => void chooseSslFile("sslCaPath")}
+                onClear={() => set("sslCaPath", "")}
+              />
+              <SslFileRow
+                label="Client certificate"
+                hint="PEM; pair it with the key"
+                value={form.sslClientCertPath}
+                onChange={(value) => set("sslClientCertPath", value)}
+                onBrowse={() => void chooseSslFile("sslClientCertPath")}
+                onClear={() => set("sslClientCertPath", "")}
+              />
+              <SslFileRow
+                label="Client key"
+                hint="unencrypted PEM private key"
+                value={form.sslClientKeyPath}
+                onChange={(value) => set("sslClientKeyPath", value)}
+                onBrowse={() => void chooseSslFile("sslClientKeyPath")}
+                onClear={() => set("sslClientKeyPath", "")}
+              />
+            </>
+          ) : (
+            <span className="field-hint field-span-2">
+              Certificate paths come from the URI (sslrootcert, sslca, sslcert,
+              sslkey).
+            </span>
+          )
+        ) : null}
 
         <div className="field">
           <span className="field-label">Colour</span>

@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Columns3, Copy, Eye, FileBraces, Table2 } from "lucide-react";
+import { Columns3, Copy, Eye, FileBraces, Pencil, Table2 } from "lucide-react";
 import clsx from "clsx";
 import {
   cellClassName,
@@ -22,6 +22,7 @@ interface Props {
   rowOffset?: number;
   emptyTitle?: string;
   emptyMessage?: string;
+  onEditRow?: (rowIndex: number) => void;
 }
 
 interface CellMenu {
@@ -44,6 +45,7 @@ export function ResultGrid({
   rowOffset = 0,
   emptyTitle = "No rows",
   emptyMessage = "The statement returned no rows.",
+  onEditRow,
 }: Props) {
   const { notify } = useToast();
   const [menu, setMenu] = useState<CellMenu | null>(null);
@@ -80,6 +82,16 @@ export function ResultGrid({
 
   const menuItems: MenuItem[] = menu
     ? [
+        ...(onEditRow
+          ? [
+              {
+                label: "Edit row",
+                icon: <Pencil size={13} />,
+                onSelect: () => onEditRow(menu.rowIndex),
+              },
+              { label: "", separator: true },
+            ]
+          : []),
         {
           label: "View cell",
           icon: <Eye size={13} />,

@@ -26,7 +26,18 @@ variant without telling the Tech Lead.
 
 ```ts
 export type Dialect = "mysql" | "mariadb" | "postgres" | "mongodb";
-export type SslMode = "disable" | "prefer" | "require";
+export type SslMode =
+  | "disable"
+  | "prefer"
+  | "require"
+  | "verify-ca"
+  | "verify-full";
+
+export interface SslFiles {
+  caPath: string | null;          // PEM CA / chain used for verification
+  clientCertPath: string | null;  // PEM client certificate
+  clientKeyPath: string | null;   // unencrypted PEM private key
+}
 
 export interface ConnectionProfile {
   id: string;
@@ -37,6 +48,7 @@ export interface ConnectionProfile {
   username: string;
   database: string | null;
   ssl: SslMode;
+  sslFiles?: SslFiles | null;
   color: string | null;
   readOnly: boolean;
   /** Sanitised URI, password removed; present when created from a connection string. */
@@ -54,6 +66,7 @@ export interface ConnectionInput {
   password?: string | null;    // write-only, optional on update
   database?: string | null;
   ssl?: SslMode;
+  sslFiles?: SslFiles | null;
   color?: string | null;
   readOnly?: boolean;
   /** Raw URI on input; Rust strips the password before saving. */
@@ -88,15 +101,55 @@ export type Cell =
 
 export interface ResultColumn { name: string; typeName: string; }
 
-export interface QueryResult {
+export interface QueryParams {
+  positional?: Cell[];           // nth ? (MySQL) or $n (PostgreSQL, index n-1)
+  named?: Record<string, Cell>;  // :name
+}
+
+export interface QueryParameters {
+  positional: number;   // highest positional index used, 0 when none
+  named: string[];      // unique names, first-appearance order
+  mixed: boolean;       // positional and named in the same statement
+}
+
+export interface QueryError {
+  index: number;        // 1-based statement index that failed
+  code: string;         // same codes as IpcError
+  message: string;
+}
+
+export interface QueryTarget {
+  database: string;
+  schema: string;
+  table: string;
+  /** Source columns in select-list order; null for `SELECT *`. */
+  columns: string[] | null;
+}
+
+export interface ResultSet {
+  index: number;        // 1-based statement index in the script
+  sql: string;          // statement text as executed (parameters substituted)
   columns: ResultColumn[];
   rows: Cell[][];
   rowCount: number;
   affectedRows: number;
   lastInsertId: string | null;
   durationMs: number;
-  statements: number;
+  truncated: boolean;   // per-set cap or row budget reached
+  error: QueryError | null;
+}
+
+export interface QueryResult {
+  columns: ResultColumn[];       // mirrors the last successful set
+  rows: Cell[][];
+  rowCount: number;
+  affectedRows: number;
+  lastInsertId: string | null;
+  durationMs: number;            // wall time for the whole script
+  statements: number;            // statements attempted
   notices: string[];
+  results: ResultSet[];
+  error: QueryError | null;      // first failed statement, null on success
 }
 
 export type FilterOp =
@@ -302,8 +355,11 @@ user/host/port/database fill the profile fields, and SSL is taken from
 `sslmode`/`ssl-mode` or Mongo `tls`/`ssl`. A password in the URI is moved to the
 OS keychain; the profile stores the URI with the password removed and all query
 parameters kept. `mongodb+srv://` is passed to the MongoDB driver, which resolves
-the DNS SRV/TXT records; an explicit port is rejected. Multi-host
-`mongodb://host1,host2` URIs are not supported by the single-host profile model.
+the DNS SRV/TXT records; an explicit port is rejected, the profile's parsed default
+port is display-only, and the URI is never rewritten with a host or port. It cannot
+be combined with an SSH tunnel (`validation`); use `mongodb://host:port` for a
+tunnel. Multi-host `mongodb://host1,host2` URIs are not supported by the
+single-host profile model.
 
 ## Commands
 
@@ -343,17 +399,79 @@ and `database` elsewhere.
 
 | Command | Args | Returns |
 |---|---|---|
-| `execute_query` | `id, database, schema, sql, limit?` | `QueryResult` |
+| `scan_query_parameters` | `id, sql` | `QueryParameters` |
+| `query_target` | `id, database, schema, sql` | `QueryTarget \| null` |
+| `execute_query` | `id, database, schema, sql, limit?, queryId?, params?` | `QueryResult` |
 | `fetch_rows` | `id, database, schema, table, query: RowQuery` | `TablePage` |
 | `insert_row` | `id, database, schema, table, values: Record<string, Cell>` | `WriteResult` |
 | `update_row` | `id, database, schema, table, values, key` | `WriteResult` |
 | `delete_row` | `id, database, schema, table, key` | `WriteResult` |
 
 `execute_query` splits the script into statements, runs them in order and returns
-the last result set. `limit` (default 500, max 5000) truncates SELECT output.
-On PostgreSQL, `execute_query` sets `search_path` to `schema` on the pooled
-connection before running the script. Writes are refused on a read-only profile
-with `code: "validation"`.
+one result set per attempted statement. `limit` (default 500, max 5000) caps each
+SELECT set. On PostgreSQL, `execute_query` sets `search_path` to `schema` on the
+pooled connection before running the script. Writes are refused on a read-only
+profile with `code: "validation"`.
+
+- Statements are split **before** parameters are substituted, so a rendered value
+  that contains `;` cannot change the statement count. Statements that still
+  contain a placeholder after substitution are refused with `validation` and name
+  the missing key. Supplied values no statement uses are reported as a notice.
+- A failing statement stops the script and resolves with the sets collected so far
+  plus `error` (first failure). Pre-flight failures, a failed connection and
+  cancellation still reject with `IpcError`; cancellation drops partial sets.
+- Retained rows across sets are capped at 20 000. Later SELECT sets keep their
+  `columns`, get `rows: []`, `truncated: true` and one notice.
+
+### Query parameters
+
+`scan_query_parameters` splits the script exactly like `execute_query` and reports
+the placeholders of the dialect, without touching a database:
+
+- MySQL/MariaDB: `?` (positional) and `:name` (named).
+- PostgreSQL: `$1`..`$n` (positional) and `:name` (named). `::` casts, `:=`
+  assignments, jsonb `?` and placeholders inside strings, comments or dollar quotes
+  are not parameters.
+- Positional and named placeholders in one statement set `mixed: true`; running
+  such a statement is refused.
+- Values are typed `Cell`s. `Text`, `Bool`, `Time`, `Uuid`, `Json` and `Bytes`
+  render through `literal()`; `Int`, `Dec` and `Float` are rendered unquoted after
+  numeric validation; `Null` renders `NULL`.
+
+### Updatable query results
+
+`query_target` parses one result set's SQL without touching the database and
+returns the table a row editor may update, or `null`. It accepts exactly one
+`SELECT` from one table with no `JOIN` anywhere, no
+`UNION/INTERSECT/EXCEPT/GROUP BY/HAVING/DISTINCT`, no CTE, `INTO`, `FOR
+UPDATE/SHARE` or derived table, and a select list of `*`, `alias.*` or plain
+columns with optional aliases. `WHERE`, `ORDER BY`, `LIMIT` and `OFFSET` are
+allowed. A MySQL `db.table` and a PostgreSQL `schema.table` are accepted; three
+parts are refused. `columns` is `null` for `*` and the source columns in
+select-list order otherwise. PK, view and read-only checks belong to the caller
+and are not part of this command.
+
+### TLS client certificates
+
+`sslFiles` carries paths only; no secret and no passphrase is stored with it.
+
+| mode | MySQL / MariaDB | PostgreSQL |
+|---|---|---|
+| `disable` | no TLS | no TLS |
+| `prefer` | TLS if available, unverified | TLS if available, unverified |
+| `require` | TLS required, unverified | TLS required, unverified |
+| `verify-ca` | chain checked against `caPath` and system roots | same |
+| `verify-full` | `verify-ca` plus host name (`VerifyIdentity`) | `verify-ca` plus host name |
+
+- `clientCertPath` and `clientKeyPath` must be supplied together; a key must be
+  an unencrypted PEM (`BEGIN PRIVATE KEY`, `BEGIN RSA PRIVATE KEY` or
+  `BEGIN EC PRIVATE KEY`). Encrypted keys are refused with `validation`.
+- `sslFiles` is refused with `disable` and on MongoDB connections. Paths are
+  validated when saved, tested and connected, and are machine-local.
+- URI profiles keep `sslrootcert`/`sslca`, `sslcert` and `sslkey` working through
+  sqlx's own parser; `sslFiles` overrides them when set.
+- Through an SSH tunnel the TLS peer is `127.0.0.1`, so `verify-full` needs a
+  server certificate with `SAN IP:127.0.0.1`; `verify-ca` is the tunnel-safe mode.
 
 ### Table designer
 

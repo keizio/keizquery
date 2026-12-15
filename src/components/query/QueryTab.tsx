@@ -11,6 +11,7 @@ import {
   Play,
   Plus,
   Save,
+  SlidersHorizontal,
   Square,
   Table2,
   Trash,
@@ -22,14 +23,22 @@ import {
   cancelQuery,
   executeQuery,
   getTableSchema,
+  listObjects,
+  queryTarget,
+  scanQueryParameters,
   terminateQuery,
   toIpcError,
-  type IpcError,
+  updateRow,
+  type Cell,
+  IpcError,
+  type QueryParameters,
+  type QueryParams,
   type QueryResult,
   type TableSchema,
 } from "../../lib/ipc";
 import { copyText } from "../../lib/clipboard";
 import { rowsToCsv } from "../../lib/cells";
+import { buildEditRowTarget, type EditRowTarget } from "../../lib/edit-row";
 import { formatCount, formatDuration, formatTime, truncate } from "../../lib/format";
 import {
   loadHistory,
@@ -50,6 +59,8 @@ import { PlanView } from "./PlanView";
 import { QueryBuilder } from "./QueryBuilder";
 import { parseExplain, type ParsedPlan } from "../../lib/explain";
 import { SqlEditor, type SqlEditorHandle } from "./SqlEditor";
+import { ParameterDialog, type ParamValues } from "./ParameterDialog";
+import { EditRowDialog } from "./EditRowDialog";
 import { ExportDialog } from "../transfer/ExportDialog";
 
 const schemaCache = new Map<string, Promise<TableSchema>>();
@@ -88,6 +99,41 @@ export function invalidateSchemaCache(
   }
 }
 
+function findObject(
+  objects: Array<{ name: string; kind: string }>,
+  name: string,
+): { name: string; kind: string } | null {
+  const exact = objects.find((object) => object.name === name);
+  if (exact) return exact;
+  const lower = name.toLowerCase();
+  const matches = objects.filter(
+    (object) => object.name.toLowerCase() === lower,
+  );
+  return matches.length === 1 ? matches[0] : null;
+}
+
+function missingValues(info: QueryParameters, values: ParamValues): boolean {
+  for (let index = 0; index < info.positional; index += 1) {
+    if (!values.positional[index]) return true;
+  }
+  return info.named.some((name) => !values.named[name]);
+}
+
+function collectParams(info: QueryParameters, values: ParamValues): QueryParams | null {
+  if (info.positional === 0 && info.named.length === 0) return null;
+  const positional: Cell[] = [];
+  for (let index = 0; index < info.positional; index += 1) {
+    const cell = values.positional[index];
+    if (cell) positional.push(cell);
+  }
+  const named: Record<string, Cell> = {};
+  for (const name of info.named) {
+    const cell = values.named[name];
+    if (cell) named[name] = cell;
+  }
+  return { positional, named };
+}
+
 export function QueryTab({ tab }: { tab: QueryDocTab }) {
   const {
     profiles,
@@ -113,6 +159,25 @@ export function QueryTab({ tab }: { tab: QueryDocTab }) {
   const [runNote, setRunNote] = useState<string | null>(null);
   const [cancelState, setCancelState] = useState<"idle" | "requested" | "force">("idle");
   const [activePane, setActivePane] = useState<"result" | "messages" | "plan">("result");
+  const [activeSet, setActiveSet] = useState(0);
+  const [paramInfo, setParamInfo] = useState<QueryParameters | null>(null);
+  const [paramPrompt, setParamPrompt] = useState<{
+    sql: string;
+    explain: boolean;
+    source: "all" | "selection";
+    info: QueryParameters;
+  } | null>(null);
+  const paramRef = useRef<ParamValues>({ positional: [], named: {} });
+  const [editTarget, setEditTarget] = useState<EditRowTarget | null>(null);
+  const [editingRow, setEditingRow] = useState<{
+    rowIndex: number;
+    initial: Record<string, Cell>;
+  } | null>(null);
+  const [savingRow, setSavingRow] = useState(false);
+  const [saveError, setSaveError] = useState<IpcError | null>(null);
+  const [rowEdits, setRowEdits] = useState<
+    Record<number, Record<number, Record<number, Cell>>>
+  >({});
   const [plan, setPlan] = useState<ParsedPlan | null>(null);
   const [panel, setPanel] = useState<"history" | "snippets" | "builder" | null>(null);
   const [history, setHistory] = useState<HistoryEntry[]>(() => loadHistory());
@@ -247,6 +312,28 @@ export function QueryTab({ tab }: { tab: QueryDocTab }) {
       notify("Nothing to run.", "info");
       return;
     }
+    const sqlToRun = explain
+      ? profile?.dialect === "postgres"
+        ? `EXPLAIN (FORMAT JSON) ${sql}`
+        : `EXPLAIN FORMAT=JSON ${sql}`
+      : sql;
+    let info: QueryParameters;
+    try {
+      info = await scanQueryParameters(tab.connectionId, sqlToRun);
+    } catch (caught) {
+      notify(toIpcError(caught).message, "error");
+      return;
+    }
+    if (info.mixed) {
+      notify("Use either positional or named parameters in a statement, not both.", "error");
+      return;
+    }
+    setParamInfo(info.positional > 0 || info.named.length > 0 ? info : null);
+    if (missingValues(info, paramRef.current)) {
+      setParamPrompt({ sql, explain, source, info });
+      return;
+    }
+    const params = collectParams(info, paramRef.current);
     const token = ++runToken.current;
     cancelled.current = false;
     const queryId = newId("q");
@@ -259,11 +346,6 @@ export function QueryTab({ tab }: { tab: QueryDocTab }) {
     setRunning(true);
     setError(null);
     setRunNote(null);
-    const sqlToRun = explain
-      ? profile?.dialect === "postgres"
-        ? `EXPLAIN (FORMAT JSON) ${sql}`
-        : `EXPLAIN FORMAT=JSON ${sql}`
-      : sql;
     const started = performance.now();
     try {
       const next = await executeQuery(
@@ -273,16 +355,22 @@ export function QueryTab({ tab }: { tab: QueryDocTab }) {
         sqlToRun,
         undefined,
         queryId,
+        params,
       );
       if (token !== runToken.current || cancelled.current) return;
       setResult(next);
+      setRowEdits({});
+      const withColumns = next.results.findIndex((set) => set.columns.length > 0);
+      setActiveSet(withColumns >= 0 ? withColumns : 0);
       if (explain) {
         const parsed = parseExplain(next, profile?.dialect ?? "mysql");
         setPlan(parsed);
         setActivePane(parsed ? "plan" : "messages");
       } else {
         setPlan(null);
-        setActivePane(next.columns.length > 0 ? "result" : "messages");
+        setActivePane(
+          next.results.some((set) => set.columns.length > 0) ? "result" : "messages",
+        );
       }
       const currentText = sqlRef.current;
       const stillDirty = currentText !== sql;
@@ -301,7 +389,10 @@ export function QueryTab({ tab }: { tab: QueryDocTab }) {
         at: Date.now(),
         durationMs: next.durationMs,
         rows: next.rowCount,
-        ok: true,
+        ok: next.error === null,
+        ...(next.error
+          ? { error: `${next.error.code}: ${next.error.message}` }
+          : {}),
       };
       setHistory(pushHistory(entry));
     } catch (caught) {
@@ -408,6 +499,118 @@ export function QueryTab({ tab }: { tab: QueryDocTab }) {
     };
   }, []);
 
+  const openParameters = async () => {
+    const sql = editorRef.current?.getAll() ?? sqlText;
+    if (!sql.trim()) {
+      notify("Nothing to parameterize.", "info");
+      return;
+    }
+    let info: QueryParameters;
+    try {
+      info = await scanQueryParameters(tab.connectionId, sql);
+    } catch (caught) {
+      notify(toIpcError(caught).message, "error");
+      return;
+    }
+    if (info.mixed) {
+      notify("Use either positional or named parameters in a statement, not both.", "error");
+      return;
+    }
+    if (info.positional === 0 && info.named.length === 0) {
+      notify("This SQL has no parameters.", "info");
+      setParamInfo(null);
+      return;
+    }
+    setParamInfo(info);
+    setParamPrompt({ sql, explain: false, source: "all", info });
+  };
+
+  const submitParameters = (values: ParamValues) => {
+    paramRef.current = values;
+    const pending = paramPrompt;
+    setParamPrompt(null);
+    if (!pending) return;
+    void run(pending.source, pending.explain, pending.sql);
+  };
+
+  const openEditRow = (rowIndex: number) => {
+    const target = editTarget;
+    if (!target || target.setIndex !== activeSet) return;
+    const row = activeRows[rowIndex];
+    if (!row) return;
+    const initial: Record<string, Cell> = {};
+    for (const field of target.fields) {
+      initial[field.source] = row[field.resultIndex] ?? { k: "null" };
+    }
+    const missing = target.primaryKey.some((name) => {
+      const cell = initial[name];
+      return !cell || cell.k === "null";
+    });
+    if (missing) {
+      notify("This row has no primary-key value, so it cannot be edited.", "error");
+      return;
+    }
+    setSaveError(null);
+    setEditingRow({ rowIndex, initial });
+  };
+
+  const saveEditRow = async (changes: Record<string, Cell>) => {
+    const target = editTarget;
+    const editing = editingRow;
+    if (!target || !editing || target.setIndex !== activeSet) return;
+    if (Object.keys(changes).length === 0) return;
+    const key: Record<string, Cell> = {};
+    for (const name of target.primaryKey) {
+      const cell = editing.initial[name];
+      if (!cell || cell.k === "null") {
+        setSaveError(
+          new IpcError("validation", "This row has no primary-key value."),
+        );
+        return;
+      }
+      key[name] = cell;
+    }
+    setSavingRow(true);
+    setSaveError(null);
+    try {
+      const write = await updateRow(
+        tab.connectionId,
+        target.database,
+        target.schema,
+        target.table,
+        changes,
+        key,
+      );
+      if (write.affectedRows === 0) {
+        setSaveError(
+          new IpcError(
+            "db",
+            "No rows were updated; the row may have been deleted or already had these values. Run the query again.",
+          ),
+        );
+        return;
+      }
+      const indexed: Record<number, Cell> = {};
+      for (const field of target.fields) {
+        const cell = changes[field.source];
+        if (cell) indexed[field.resultIndex] = cell;
+      }
+      const setIndex = target.setIndex;
+      const rowIndex = editing.rowIndex;
+      setRowEdits((existing) => {
+        const forSet = { ...(existing[setIndex] ?? {}) };
+        forSet[rowIndex] = { ...(forSet[rowIndex] ?? {}), ...indexed };
+        return { ...existing, [setIndex]: forSet };
+      });
+      setEditingRow(null);
+      notify("Row updated.", "success");
+    } catch (caught) {
+      setSaveError(toIpcError(caught));
+    } finally {
+      setSavingRow(false);
+    }
+  };
+
   const loadSql = (sql: string) => {
     sqlRef.current = sql;
     setSqlText(sql);
@@ -482,6 +685,71 @@ export function QueryTab({ tab }: { tab: QueryDocTab }) {
   };
 
   const noticeCount = result?.notices.length ?? 0;
+  useEffect(() => {
+    let alive = true;
+    setEditTarget(null);
+    const set = result?.results?.[activeSet];
+    if (!set || !set.sql.trim() || set.columns.length === 0) return;
+    if (!profile || profile.readOnly || profile.dialect === "mongodb") return;
+    const sql = set.sql;
+    const columns = set.columns;
+    void (async () => {
+      try {
+        const target = await queryTarget(
+          tab.connectionId,
+          tab.database,
+          tab.schema,
+          sql,
+        );
+        if (!target || !alive) return;
+        const objects = await listObjects(
+          tab.connectionId,
+          target.database,
+          target.schema,
+        );
+        if (!alive) return;
+        const object = findObject(objects, target.table);
+        if (!object || object.kind !== "table") return;
+        const loaded = await tableSchema(
+          tab.connectionId,
+          target.database,
+          target.schema,
+          target.table,
+        );
+        if (!alive) return;
+        const built = buildEditRowTarget(activeSet, target, columns, loaded);
+        if (built && alive) setEditTarget(built);
+      } catch {
+        // Hide the item rather than offer a form that cannot be applied.
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, [
+    activeSet,
+    profile,
+    result,
+    tab.connectionId,
+    tab.database,
+    tab.schema,
+  ]);
+
+  const sets = result?.results ?? [];
+  const active = sets[activeSet] ?? null;
+  const activeColumns = active ? active.columns : (result?.columns ?? []);
+  const baseRows = active ? active.rows : (result?.rows ?? []);
+  const activeRows = useMemo(() => {
+    const edits = rowEdits[activeSet];
+    if (!edits) return baseRows;
+    return baseRows.map((row, rowIndex) => {
+      const rowEdit = edits[rowIndex];
+      if (!rowEdit) return row;
+      return row.map((cell, cellIndex) => rowEdit[cellIndex] ?? cell);
+    });
+  }, [activeSet, baseRows, rowEdits]);
+  const activeRowCount = active ? active.rowCount : (result?.rowCount ?? 0);
+  const canCopyResult = Boolean(result && activeColumns.length > 0);
 
   return (
     <div className="doc query-doc">
@@ -525,6 +793,18 @@ export function QueryTab({ tab }: { tab: QueryDocTab }) {
           <ListTree size={13} />
           Explain
         </button>
+        {paramInfo && paramInfo.positional + paramInfo.named.length > 0 ? (
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => void openParameters()}
+            disabled={running}
+            title="Edit query parameter values"
+          >
+            <SlidersHorizontal size={13} />
+            Parameters
+          </button>
+        ) : null}
         {running ? (
           <button type="button" className="btn btn-sm btn-danger-ghost" onClick={() => void stop()}>
             <Square size={12} />
@@ -623,7 +903,9 @@ export function QueryTab({ tab }: { tab: QueryDocTab }) {
               >
                 <Table2 size={12} />
                 Result
-                {result ? <span className="pane-count">{formatCount(result.rowCount, "rows")}</span> : null}
+                {result ? (
+                  <span className="pane-count">{formatCount(activeRowCount, "rows")}</span>
+                ) : null}
               </button>
               {plan ? (
                 <button
@@ -656,14 +938,14 @@ export function QueryTab({ tab }: { tab: QueryDocTab }) {
                   {result.affectedRows > 0 ? ` · ${formatCount(result.affectedRows, "affected")}` : ""}
                 </span>
               ) : null}
-              {result && result.columns.length > 0 ? (
+              {canCopyResult ? (
                 <button
                   type="button"
                   className="icon-button icon-button-xs"
                   aria-label="Copy result as CSV"
                   title="Copy result as CSV"
                   onClick={() => {
-                    void copyText(rowsToCsv(result.columns, result.rows))
+                    void copyText(rowsToCsv(activeColumns, activeRows))
                       .then(() => notify("Result copied as CSV.", "success"))
                       .catch((caught) => notify("Copy failed.", "error", String(caught)));
                   }}
@@ -712,7 +994,65 @@ export function QueryTab({ tab }: { tab: QueryDocTab }) {
                 error ? (
                   <ErrorState error={error} compact />
                 ) : result ? (
-                  <ResultGrid columns={result.columns} rows={result.rows} />
+                  <>
+                    {sets.length > 1 ? (
+                      <div className="result-sets" role="tablist" aria-label="Result sets">
+                        {sets.map((set, index) => (
+                          <button
+                            key={set.index}
+                            type="button"
+                            role="tab"
+                            aria-selected={index === activeSet}
+                            className={clsx(
+                              "pane-tab",
+                              "result-set-chip",
+                              index === activeSet && "pane-tab-active",
+                              set.error && "pane-tab-danger",
+                            )}
+                            title={
+                              set.error
+                                ? `${set.error.code}: ${set.error.message}`
+                                : truncate(set.sql, 140)
+                            }
+                            onClick={() => setActiveSet(index)}
+                          >
+                            {set.index}
+                            <span className="pane-count">
+                              {set.error
+                                ? "failed"
+                                : set.affectedRows > 0
+                                  ? formatCount(set.affectedRows, "affected")
+                                  : formatCount(set.rowCount, "rows")}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    ) : null}
+                    {result.error ? (
+                      <div className="notice-bar" role="alert">
+                        <Info size={13} aria-hidden="true" />
+                        <span>
+                          Statement {result.error.index} failed: {result.error.message}
+                        </span>
+                      </div>
+                    ) : null}
+                    {activeColumns.length > 0 ? (
+                      <ResultGrid
+                        columns={activeColumns}
+                        rows={activeRows}
+                        {...(editTarget && editTarget.setIndex === activeSet
+                          ? { onEditRow: openEditRow }
+                          : {})}
+                      />
+                    ) : (
+                      <EmptyState
+                        compact
+                        icon={<Table2 size={22} />}
+                        title="No rows to show"
+                        message="This statement returned no columns. Check Messages for its summary."
+                      />
+                    )}
+                  </>
                 ) : (
                   <EmptyState
                     compact
@@ -976,11 +1316,34 @@ export function QueryTab({ tab }: { tab: QueryDocTab }) {
                         schema={tab.schema}
           table={null}
           result={{
-            columns: result.columns,
-            rows: result.rows,
+            columns: activeColumns,
+            rows: activeRows,
             label: tab.title,
           }}
           onClose={() => setExportOpen(false)}
+        />
+      ) : null}
+
+      {editingRow && editTarget ? (
+        <EditRowDialog
+          target={editTarget}
+          initial={editingRow.initial}
+          saving={savingRow}
+          error={saveError}
+          onSave={(changes) => void saveEditRow(changes)}
+          onClose={() => {
+            setEditingRow(null);
+            setSaveError(null);
+          }}
+        />
+      ) : null}
+
+      {paramPrompt ? (
+        <ParameterDialog
+          info={paramPrompt.info}
+          values={paramRef.current}
+          onSubmit={submitParameters}
+          onClose={() => setParamPrompt(null)}
         />
       ) : null}
     </div>
@@ -1046,6 +1409,21 @@ function MessagesPane({
           <dd>{result.notices.length}</dd>
         </div>
       </dl>
+      {result.results.length > 0 ? (
+        <ul className="notice-list">
+          {result.results.map((set) => (
+            <li key={set.index}>
+              <Info size={12} aria-hidden="true" />
+              <span>
+                {set.index}.{" "}
+                {set.error
+                  ? `${set.error.code}: ${set.error.message}`
+                  : `${formatCount(set.rowCount, "rows")} · ${formatCount(set.affectedRows, "affected")} · ${formatDuration(set.durationMs)}`}
+              </span>
+            </li>
+          ))}
+        </ul>
+      ) : null}
       {result.notices.length > 0 ? (
         <ul className="notice-list">
           {result.notices.map((notice, index) => (
