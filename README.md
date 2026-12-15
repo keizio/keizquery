@@ -5,6 +5,8 @@
   Tauri 2 · Rust · React 19 · one window, four engines.</p>
   <p>
     <img alt="Version 0.1.0" src="https://img.shields.io/badge/version-0.1.0-f2b45a">
+    <a href="https://github.com/keizio/keizquery/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/keizio/keizquery/actions/workflows/ci.yml/badge.svg"></a>
+    <a href="https://github.com/keizio/keizquery/releases/latest"><img alt="Release" src="https://github.com/keizio/keizquery/actions/workflows/release.yml/badge.svg"></a>
     <img alt="Tauri 2" src="https://img.shields.io/badge/Tauri-2-24C8DB">
     <img alt="Rust" src="https://img.shields.io/badge/Rust-stable-000000">
     <img alt="React 19" src="https://img.shields.io/badge/React-19-61DAFB">
@@ -189,18 +191,18 @@ sets `search_path` to its schema. See
 
 ### macOS
 
-A ready DMG is in
-[`release/keizquery-0.1.0-macos-arm64.dmg`](release/keizquery-0.1.0-macos-arm64.dmg).
+Ready-to-install DMGs for Apple Silicon and Intel Macs are attached to the
+[latest GitHub release](https://github.com/keizio/keizquery/releases/latest).
 
 1. Open the DMG and drag **keizquery** to **Applications**.
 2. First launch: if macOS says the developer cannot be verified, right-click the
    app and choose **Open**, or run
    `xattr -dr com.apple.quarantine /Applications/keizquery.app`.
 
-The app is ad-hoc signed (Apple Silicon requires a signature) but not notarised;
-notarisation needs an Apple Developer ID. Tauri's own DMG step uses Finder
-AppleScript and can time out on a locked or headless Mac; the release DMG is built
-from the same `.app` with `hdiutil`.
+The release apps are ad-hoc signed (Apple Silicon requires a signature) but not
+notarised; notarisation needs an Apple Developer ID. The
+[release workflow](.github/workflows/release.yml) builds both DMGs on a GitHub
+macOS runner, so the local Finder/AppleScript DMG timeout no longer matters.
 
 ### Build from source
 
@@ -217,6 +219,20 @@ pnpm tauri build   # release bundle
 ```
 
 Output: `src-tauri/target/release/bundle/`.
+
+### Release
+
+CI runs `pnpm build`, `cargo test --lib` and a Tauri app bundle on every push to
+`main` and pull request. To publish, push a version tag:
+
+```bash
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+[`.github/workflows/release.yml`](.github/workflows/release.yml) builds
+`aarch64-apple-darwin` and `x86_64-apple-darwin` DMGs and publishes them on a
+GitHub release. No signing secrets are required.
 
 ## Quick start
 
@@ -310,7 +326,7 @@ src-tauri/src/smoke.rs  Live Docker smoke suite
 docs/                   Architecture, contract, plan, verification, icon
 docs/screenshots/       Generated README images and mock IPC fixture
 public/brand/           App icon and web assets
-release/                Built macOS DMG
+release/                Local DMG output (ignored)
 ```
 
 ## Development and tests

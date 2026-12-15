@@ -1,0 +1,60 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    name: macOS ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+          - target: x86_64-apple-darwin
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - run: pnpm install --frozen-lockfile
+
+      - uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: ${{ github.ref_name }}
+          releaseName: "keizquery ${{ github.ref_name }}"
+          releaseBody: |
+            macOS builds for Apple Silicon (`aarch64`) and Intel (`x86_64`).
+
+            The app is ad-hoc signed but not notarised. On first launch, if macOS
+            says the developer cannot be verified, right-click the app and choose
+            **Open**, or run:
+
+            ```bash
+            xattr -dr com.apple.quarantine /Applications/keizquery.app
+            ```
+          releaseDraft: false
+          prerelease: false
+          args: --target ${{ matrix.target }}

@@ -16,6 +16,29 @@ Time box: one session. This is a prototype, not a production release.
 | 2 | MongoDB live: insert, find/filter/sort, update, delete, indexes, drop | **Pass** |
 | 3 | Desktop window completes one query end-to-end | **Pass** — connected "Demo MySQL" (127.0.0.1:13306), expanded `keizdb`, opened `keiz_demo` (3 rows in the grid at 23 ms), ran `SELECT name, qty FROM keiz_demo ORDER BY qty DESC` in a Query tab; result 3 rows in 2 ms. |
 
+## Release automation (15 Dec)
+
+GitHub Actions now covers build and release:
+
+- `.github/workflows/ci.yml` runs on pushes to `main`, pull requests and manual
+  dispatch: `pnpm install --frozen-lockfile`, `pnpm build`, `cargo test --lib`,
+  then `pnpm tauri build --bundles app` on `macos-latest`.
+- `.github/workflows/release.yml` runs on `v*` tags, builds
+  `aarch64-apple-darwin` and `x86_64-apple-darwin` with
+  `tauri-apps/tauri-action`, and publishes both DMGs on a GitHub release with
+  `contents: write` and `GITHUB_TOKEN`.
+- README install instructions now point at the latest GitHub release instead of the
+  ignored local `release/` DMG.
+
+Not verified locally:
+
+- No GitHub runner was available in this session, so neither workflow has run and no
+  release asset exists yet.
+- `actionlint` and a YAML linter were not installed; the workflow syntax was
+  reviewed by hand only.
+- The tag `v0.1.0` points at the release commit; its workflows start only after
+  the push.
+
 ## Increment: Edit row in the table data tab (15 Dec)
 
 The table data tab now exposes **Edit row** for a single-row selection. The form
